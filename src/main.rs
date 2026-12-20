@@ -83,6 +83,7 @@ fn run_app(backend: app::GraphicsBackend, renderer_fallback: bool) -> eframe::Re
             .with_title("Bunnery")
             .with_inner_size([width, height])
             .with_min_inner_size([720.0, 520.0])
+            .with_drag_and_drop(true)
             .with_icon(Arc::new(app_icon())),
         ..Default::default()
     };

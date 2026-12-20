@@ -17,14 +17,23 @@ use crate::model::Photo;
 use crate::rating::Rating;
 use crate::thumbs::{ThumbResult, ThumbService, ViewerLoader, ViewerResult};
 use crate::ui;
+use crate::ui::slide::SlideState;
+use crate::ui::swipe::SwipeState;
 use crate::ui::theme::ThemeMode;
 use crate::util;
+
+mod filters;
+mod importer;
+mod libraries;
+mod selection;
+mod viewer;
+
+use viewer::VideoPlaybackPrefs;
+pub use viewer::{VideoClickFeedback, VideoViewerState, ViewerState};
 
 pub const MAX_THUMB_TEXTURES: usize = 600;
 /// Approximate memory budget for cached grid thumbnails and viewer images.
 const MAX_THUMB_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_VIEWER_TEXTURES: usize = 3;
-const MAX_VIEWER_TEXTURE_BYTES: usize = 80 * 1024 * 1024;
 
 /// Pages shown on the left rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,11 +199,14 @@ impl SourceFilter {
 }
 
 /// An entry in a mixed photo and video view, such as Favorites or an open album.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FavoriteItem {
     Photo(usize),
     Video(usize),
 }
+
+/// One item in a viewer playlist. The playlist can mix photos and videos.
+pub type ViewerItem = FavoriteItem;
 
 /// Cover image for an album: its newest photo, or a video when the album has no photos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,12 +215,45 @@ pub enum AlbumCover {
     Video(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SelectionDragStage {
+    /// Pressed, but not yet moving or holding long enough.
+    Pending,
+    /// Selection rectangle is active.
+    Rect,
+    /// A touch hold opened the tile context menu.
+    Menu,
+    /// This press only dismisses an open popup.
+    Dismiss,
+}
+
 #[derive(Clone, Copy)]
 pub struct SelectionDrag {
     pub start: egui::Pos2,
     pub current: egui::Pos2,
-    pub active: bool,
+    pub stage: SelectionDragStage,
     pub additive: bool,
+    /// True when the drag started from a touch screen press.
+    pub touch: bool,
+    /// Time when the press started, in egui seconds.
+    pub started_at: f64,
+    /// Selected tile under the finger when a touch press started.
+    pub context_tile: Option<u64>,
+}
+
+impl SelectionDrag {
+    /// True when this press must not also click the tile below it.
+    pub fn blocks_click(&self) -> bool {
+        self.stage != SelectionDragStage::Pending
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TouchTileMenu {
+    pub tile_id: u64,
+    pub pos: egui::Pos2,
+    /// Popup id once the tile has drawn the menu.
+    pub popup_id: Option<egui::Id>,
 }
 
 pub struct DeleteConfirmState {
@@ -242,82 +287,6 @@ struct ScreenshotCapture {
     clipboard_changed_at: Option<Instant>,
     overlay_seen: bool,
     overlay_gone_at: Option<Instant>,
-}
-
-pub struct ViewerState {
-    /// Position in the viewer's photo list.
-    pub pos: usize,
-    /// Photo indexes the viewer can step through.
-    pub playlist: Vec<usize>,
-    pub current_id: u64,
-    /// 1.0 means "fit to window".
-    pub zoom: f32,
-    pub pan: egui::Vec2,
-    pub loading: bool,
-    /// Cloud service the photo is being downloaded from, if any.
-    pub downloading: Option<crate::cloud::CloudProvider>,
-    pub error: Option<String>,
-    /// EXIF fields read for the current photo, when the file is available.
-    pub exif: Option<crate::exif_info::ExifInfo>,
-    /// Develop adjustments for the current photo, when it is a RAW file.
-    pub raw: Option<crate::raw_develop::RawAdjustments>,
-    /// Last RAW export result shown in the develop panel.
-    pub raw_status: Option<String>,
-    /// True while the RAW develop panel shows the original preview.
-    pub raw_show_original: bool,
-    /// True while the left RAW develop panel is open.
-    pub left_panel_open: bool,
-    /// True while the right info panel is open.
-    pub right_panel_open: bool,
-    /// Drawing edits for the current photo while the Edit panel is open.
-    pub edit: Option<crate::image_edit::EditState>,
-    /// Last image edit result shown in the edit panel.
-    pub edit_status: Option<String>,
-    /// True while the base image for the Edit panel is loading.
-    pub edit_loading: bool,
-    /// True when the Edit panel could not load its base image.
-    pub edit_failed: bool,
-    /// Saved strokes kept while the Edit panel is closed.
-    pub edit_strokes: Vec<crate::image_edit::EditStroke>,
-    /// Brush tool and color kept while the Edit panel is closed.
-    pub edit_tool: crate::image_edit::EditTool,
-    pub edit_color: [u8; 3],
-    /// Swipe gesture state.
-    pub swipe_active: bool,
-    pub swipe_dx: f32,
-    pub wheel_acc: f32,
-    pub wheel_scroll_last: f64,
-    pub wheel_lock: bool,
-    /// Slide animation after moving to the previous or next photo.
-    pub slide_dir: f32,
-    pub slide_started: f64,
-}
-
-/// Feedback shown over the video after a play or pause click.
-#[derive(Clone, Copy)]
-pub struct VideoClickFeedback {
-    pub started: f64,
-    pub show_pause: bool,
-}
-
-/// A video open in Bunnery's own player.
-pub struct VideoViewerState {
-    pub playlist: Vec<Photo>,
-    pub pos: usize,
-    pub player: crate::video::VideoPlayer,
-    pub texture: Option<TextureHandle>,
-    pub status: crate::video::VideoStatus,
-    pub fullscreen: bool,
-    pub shuffle: bool,
-    pub repeat: bool,
-    pub was_ended: bool,
-    /// Time of the last mouse or keyboard input, for hiding the controls.
-    pub last_activity: f64,
-    pub menu_open: bool,
-    pub show_info: bool,
-    pub seek_dragging: bool,
-    pub volume_dragging: bool,
-    pub click_feedback: Option<VideoClickFeedback>,
 }
 
 /// Health shown by the sidebar status indicator.
@@ -356,6 +325,10 @@ pub struct BunneryApp {
     pub selected_ids: HashSet<u64>,
     /// Last clicked item for Shift+click range selection.
     pub selection_anchor: Option<u64>,
+    /// Touch selection mode: after a long press, taps toggle items instead of opening them.
+    pub touch_selection_mode: bool,
+    /// Open context menu for a selected tile after a touch hold.
+    pub touch_tile_menu: Option<TouchTileMenu>,
     /// Rectangle drag selection in the gallery grid.
     pub selection_drag: Option<SelectionDrag>,
     /// Open delete confirmation dialog.
@@ -375,7 +348,6 @@ pub struct BunneryApp {
     /// Expanded floating sidebar state and animation progress.
     pub sidebar_expanded: bool,
     pub sidebar_progress: f32,
-    pub sidebar_last_frame: f64,
     /// Last nav icon clicked once, with its time, for the double-click toggle.
     pub sidebar_last_click: Option<(usize, f64)>,
     pub years: Vec<i32>,
@@ -449,7 +421,6 @@ pub struct BunneryApp {
     pub renderer_fallback: bool,
     pub settings_open: bool,
     pub settings_progress: f32,
-    pub settings_last_frame: f64,
     pub settings_tab: ui::settings::SettingsTab,
     pub settings_confirm: Option<ui::settings::MaintenanceAction>,
     pub settings_notice: Option<String>,
@@ -478,6 +449,7 @@ pub struct BunneryApp {
     viewer_lru: Vec<u64>,
     pub viewer: Option<ViewerState>,
     pub video_viewer: Option<VideoViewerState>,
+    video_prefs: VideoPlaybackPrefs,
 
     pub frame: u64,
     window_focused: bool,
@@ -593,6 +565,8 @@ impl BunneryApp {
             gallery_items: Vec::new(),
             selected_ids: HashSet::new(),
             selection_anchor: None,
+            touch_selection_mode: false,
+            touch_tile_menu: None,
             selection_drag: None,
             delete_confirm: None,
             view_mode,
@@ -607,7 +581,6 @@ impl BunneryApp {
             create_open: false,
             sidebar_expanded: false,
             sidebar_progress: 0.0,
-            sidebar_last_frame: 0.0,
             sidebar_last_click: None,
             years: Vec::new(),
             locations,
@@ -655,7 +628,6 @@ impl BunneryApp {
             renderer_fallback,
             settings_open: false,
             settings_progress: 0.0,
-            settings_last_frame: 0.0,
             settings_tab: ui::settings::SettingsTab::General,
             settings_confirm: None,
             settings_notice: None,
@@ -676,6 +648,7 @@ impl BunneryApp {
             viewer_lru: Vec::new(),
             viewer: None,
             video_viewer: None,
+            video_prefs: VideoPlaybackPrefs::default(),
             frame: 0,
             window_focused: false,
             layout: None,
@@ -703,8 +676,7 @@ impl BunneryApp {
                         app.videos.len() - 1
                     }
                 };
-                let video = app.videos[index].clone();
-                app.open_video_at(ctx, vec![video], 0);
+                app.open_viewer_playlist(ctx, vec![ViewerItem::Video(index)], 0);
             } else {
                 crate::logging::info(format!(
                     "opening image from command line: {}",
@@ -810,38 +782,6 @@ impl BunneryApp {
             self.index_error = Some(format!("The photo index could not start: {e}"));
         }
         ctx.request_repaint();
-    }
-
-    /// Show the folder picker, then copy the chosen folders' photos and videos
-    /// into `Pictures\Imported` in the background.
-    pub fn import_from_folders(&mut self, ctx: &Context) {
-        if self.importing {
-            return;
-        }
-        let folders = match import::pick_folders() {
-            Ok(folders) => folders,
-            Err(e) => {
-                crate::logging::warn(format!("import: {e}"));
-                self.show_import_notice(ctx, e);
-                return;
-            }
-        };
-        if folders.is_empty() {
-            return;
-        }
-        let (tx, rx) = channel();
-        self.import_rx = Some(rx);
-        self.importing = true;
-        self.import_progress = (0, 0);
-        self.import_notice = None;
-        import::start_import(folders, tx);
-        ctx.request_repaint();
-    }
-
-    fn show_import_notice(&mut self, ctx: &Context, message: String) {
-        crate::logging::info(message.clone());
-        self.import_notice = Some(message);
-        self.import_notice_until = ctx.input(|i| i.time) + 8.0;
     }
 
     /// Open the native Windows screenshot tool. The screenshot folder and the
@@ -953,8 +893,7 @@ impl BunneryApp {
         };
         self.rebuild_search_text();
         self.recompute_filter();
-        let mut position = self.filtered.iter().position(|&item| item == index);
-        if position.is_none() {
+        if !self.filtered.contains(&index) {
             let has_photo_list = matches!(
                 self.tab,
                 Tab::Gallery | Tab::Local | Tab::Cloud | Tab::Favorites
@@ -965,93 +904,17 @@ impl BunneryApp {
                 self.query.clear();
                 self.clear_filters();
                 self.recompute_filter();
-                position = self.filtered.iter().position(|&item| item == index);
             }
         }
-        let fallback = position.is_none();
-        let position = position.unwrap_or(0);
         self.scroll_generation += 1;
         self.scroll_to_top = true;
         self.timeline.reset(self.scroll_generation);
         self.filter_open = false;
         self.view_open = false;
         self.create_open = false;
-        if fallback {
-            self.open_viewer_list(ctx, vec![index], 0);
-        } else {
-            self.open_viewer(ctx, position);
-        }
+        self.open_photo_index(ctx, index);
         if let Some(viewer) = self.viewer.as_mut() {
             viewer.left_panel_open = true;
-        }
-    }
-
-    fn poll_import(&mut self, ctx: &Context) {
-        let mut finished: Option<ImportSummary> = None;
-        if let Some(rx) = &self.import_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(ImportEvent::Progress { done, total }) => {
-                        self.import_progress = (done, total);
-                    }
-                    Ok(ImportEvent::Finished(summary)) => {
-                        finished = Some(summary);
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        self.importing = false;
-                        self.import_rx = None;
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(summary) = finished {
-            self.importing = false;
-            self.import_rx = None;
-            let message = if summary.copied > 0 {
-                let mut text = format!(
-                    "Imported {} {}",
-                    util::format_count(summary.copied),
-                    if summary.copied == 1 { "item" } else { "items" }
-                );
-                if summary.failed > 0 {
-                    text.push_str(&format!(", {} failed", summary.failed));
-                }
-                text.push_str(" into Pictures\\Imported");
-                text
-            } else if summary.failed > 0 {
-                format!(
-                    "Import failed for {} {}",
-                    summary.failed,
-                    if summary.failed == 1 { "item" } else { "items" }
-                )
-            } else if let Some(first) = summary.errors.first() {
-                format!("Import: {first}")
-            } else {
-                "No photos or videos found in the selected folder.".to_string()
-            };
-            if summary.copied > 0 && !summary.errors.is_empty() {
-                crate::logging::warn(format!("import: {}", summary.errors[0]));
-            }
-            self.show_import_notice(ctx, message);
-            if summary.copied > 0 {
-                // Index the new files so they appear in the gallery. Pass the
-                // copied paths so the refresh reads them from disk directly and
-                // does not depend on Windows Search having indexed them.
-                self.start_refresh_with_imports(ctx, summary.copied_paths);
-            }
-        }
-        if self.importing {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
-        if self.import_notice.is_some() {
-            if ctx.input(|i| i.time) < self.import_notice_until {
-                ctx.request_repaint_after(Duration::from_millis(250));
-            } else {
-                self.import_notice = None;
-            }
         }
     }
 
@@ -1140,68 +1003,6 @@ impl BunneryApp {
         self.albums = list.into_iter().map(|(album, _)| album).collect();
     }
 
-    /// True when one item passes the active Filter options. The current time
-    /// is passed in so hot loops can read the clock once.
-    pub fn passes_filters_at(&self, photo: &Photo, is_video: bool, now_ms: i64) -> bool {
-        if is_video && self.kind_filter == KindFilter::Photos {
-            return false;
-        }
-        if !is_video && self.kind_filter == KindFilter::Videos {
-            return false;
-        }
-        if !self.date_filter.matches(photo.timeline_time(), now_ms) {
-            return false;
-        }
-        if self.favorites_only && self.rating_of(photo) != Rating::Favorite {
-            return false;
-        }
-        if self.with_location_only && !self.locations.contains_key(&photo.key()) {
-            return false;
-        }
-        match self.source_filter {
-            SourceFilter::All => true,
-            SourceFilter::Local => crate::cloud::provider_for(&photo.path).is_none(),
-            SourceFilter::Cloud => crate::cloud::provider_for(&photo.path).is_some(),
-        }
-    }
-
-    pub fn active_filter_count(&self) -> usize {
-        let mut count = 0;
-        if self.kind_filter != KindFilter::All {
-            count += 1;
-        }
-        if self.date_filter != DateFilter::Any {
-            count += 1;
-        }
-        if self.favorites_only {
-            count += 1;
-        }
-        if self.with_location_only {
-            count += 1;
-        }
-        if self.source_filter != SourceFilter::All {
-            count += 1;
-        }
-        count
-    }
-
-    pub fn clear_filters(&mut self) {
-        self.kind_filter = KindFilter::All;
-        self.date_filter = DateFilter::Any;
-        self.favorites_only = false;
-        self.with_location_only = false;
-        self.source_filter = SourceFilter::All;
-    }
-
-    /// Apply changed filter options and start again from the top of the grid.
-    pub fn filter_changed(&mut self, ctx: &Context) {
-        self.recompute_filter();
-        self.scroll_generation += 1;
-        self.scroll_to_top = true;
-        self.timeline.reset(self.scroll_generation);
-        ctx.request_repaint();
-    }
-
     /// Clear Bunnery's stored photo list, ratings and cleared favorites, then
     /// build the index again. Photo files and their EXIF ratings are kept.
     pub fn reset_index_database(&mut self, ctx: &Context) -> Result<(), String> {
@@ -1255,1548 +1056,6 @@ impl BunneryApp {
         Ok(())
     }
 
-    /// Kind of added library that holds this path, when the library gets a
-    /// marker on gallery tiles.
-    pub fn library_marker(&self, path: &std::path::Path) -> Option<LibraryKind> {
-        library::kind_for(&self.libraries, path).filter(|kind| kind.has_marker())
-    }
-
-    /// Kind of added library that holds this path, including local libraries.
-    pub fn library_kind(&self, path: &std::path::Path) -> Option<LibraryKind> {
-        library::kind_for(&self.libraries, path)
-    }
-
-    /// Message for a missing file, with a hint to reconnect an external drive
-    /// or network share when the path belongs to one.
-    pub fn unavailable_message(&self, path: &std::path::Path) -> Option<String> {
-        if path.exists() {
-            return None;
-        }
-        let text = path.to_string_lossy();
-        let network_path = text.starts_with("\\\\") || text.starts_with("//");
-        match self.library_kind(path) {
-            Some(LibraryKind::External) => Some(
-                "The external drive is not connected. Reconnect the drive to view this item."
-                    .to_string(),
-            ),
-            Some(LibraryKind::Network) => Some(
-                "The network share is not available. Reconnect the network share to view this item."
-                    .to_string(),
-            ),
-            Some(LibraryKind::Local) => Some(
-                "This file is not available. It may have been moved or deleted.".to_string(),
-            ),
-            None if network_path => Some(
-                "The network share is not available. Reconnect the network share to view this item."
-                    .to_string(),
-            ),
-            None => Some(
-                "This file is not available. Reconnect the drive or network share, or check that the file still exists."
-                    .to_string(),
-            ),
-        }
-    }
-
-    /// Open a video inside Bunnery, using the current view as its playlist.
-    pub fn open_video_viewer(&mut self, ctx: &Context, video_index: usize) {
-        let video_index = self.canonical_video_index(video_index);
-        let Some(video) = self.videos.get(video_index).cloned() else {
-            return;
-        };
-        if let Some(message) = self.unavailable_message(&video.path) {
-            self.show_import_notice(ctx, message);
-            return;
-        }
-        let playlist_indices: Vec<usize> = if self.group_duplicates {
-            let mut seen = HashSet::new();
-            self.filtered_videos
-                .iter()
-                .map(|&index| self.canonical_video_index(index))
-                .filter(|index| seen.insert(*index))
-                .collect()
-        } else {
-            self.filtered_videos.clone()
-        };
-        let playlist: Vec<Photo> = playlist_indices
-            .into_iter()
-            .filter_map(|index| self.videos.get(index).cloned())
-            .collect();
-        if let Some(pos) = playlist.iter().position(|item| item.key() == video.key()) {
-            self.open_video_at(ctx, playlist, pos);
-        } else {
-            self.open_video_at(ctx, vec![video], 0);
-        }
-    }
-
-    fn open_video_at(&mut self, ctx: &Context, playlist: Vec<Photo>, pos: usize) {
-        let Some(video) = playlist.get(pos) else {
-            return;
-        };
-        if let Some(message) = self.unavailable_message(&video.path) {
-            self.show_import_notice(ctx, message);
-            return;
-        }
-        if self.viewer.is_some() {
-            self.close_viewer();
-        }
-        self.settings_open = false;
-        self.filter_open = false;
-        self.view_open = false;
-        self.create_open = false;
-        let (prev_fullscreen, prev_shuffle, prev_repeat, prev_volume, prev_muted) =
-            match self.video_viewer.take() {
-                Some(old) => {
-                    let values = (
-                        old.fullscreen,
-                        old.shuffle,
-                        old.repeat,
-                        old.status.volume,
-                        old.status.muted,
-                    );
-                    drop(old);
-                    values
-                }
-                None => (false, false, false, 1.0, false),
-            };
-        let player = crate::video::VideoPlayer::open(video.path.clone(), ctx.clone());
-        player.set_volume(prev_volume);
-        player.set_muted(prev_muted);
-        let status = player.status();
-        let now = ctx.input(|i| i.time);
-        self.video_viewer = Some(VideoViewerState {
-            playlist,
-            pos,
-            player,
-            texture: None,
-            status,
-            fullscreen: prev_fullscreen,
-            shuffle: prev_shuffle,
-            repeat: prev_repeat,
-            was_ended: false,
-            last_activity: now,
-            menu_open: false,
-            show_info: false,
-            seek_dragging: false,
-            volume_dragging: false,
-            click_feedback: None,
-        });
-        ctx.request_repaint();
-    }
-
-    pub fn step_video_viewer(&mut self, ctx: &Context, delta: i32) {
-        let Some(viewer) = self.video_viewer.as_ref() else {
-            return;
-        };
-        let len = viewer.playlist.len();
-        if len == 0 {
-            return;
-        }
-        let target = if viewer.shuffle && len > 1 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize + d.as_secs() as usize)
-                .unwrap_or(0);
-            let mut next = nanos.wrapping_mul(1_103_515_245).wrapping_add(12_345) % len;
-            if next == viewer.pos {
-                next = (next + 1) % len;
-            }
-            next
-        } else {
-            let raw = viewer.pos as i64 + delta as i64;
-            if raw < 0 {
-                if viewer.repeat {
-                    len - 1
-                } else {
-                    return;
-                }
-            } else if raw as usize >= len {
-                if viewer.repeat {
-                    0
-                } else {
-                    return;
-                }
-            } else {
-                raw as usize
-            }
-        };
-        let playlist = viewer.playlist.clone();
-        self.open_video_at(ctx, playlist, target);
-    }
-
-    pub fn close_video_viewer(&mut self, ctx: &Context) {
-        if let Some(viewer) = self.video_viewer.take()
-            && viewer.fullscreen
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        }
-        ctx.request_repaint();
-    }
-
-    pub fn toggle_video_favorite_current(&mut self) {
-        let key = {
-            let Some(viewer) = self.video_viewer.as_ref() else {
-                return;
-            };
-            let Some(video) = viewer.playlist.get(viewer.pos) else {
-                return;
-            };
-            video.key()
-        };
-        if let Some(index) = self.videos.iter().position(|item| item.key() == key) {
-            self.toggle_video_favorite(index);
-        }
-    }
-
-    pub fn poll_video_viewer(&mut self, ctx: &Context) {
-        let Some(viewer) = self.video_viewer.as_mut() else {
-            return;
-        };
-        viewer.status = viewer.player.status();
-        let just_ended = viewer.status.ended && !viewer.was_ended;
-        viewer.was_ended = viewer.status.ended;
-        if just_ended && viewer.repeat && viewer.status.error.is_none() {
-            viewer.player.toggle_play();
-            viewer.status = viewer.player.status();
-            viewer.was_ended = false;
-        }
-        if let Some(frame) = viewer.player.take_frame() {
-            if let Some(texture) = viewer.texture.as_mut() {
-                texture.set(frame, TextureOptions::LINEAR);
-            } else {
-                viewer.texture =
-                    Some(ctx.load_texture("video-frame", frame, TextureOptions::LINEAR));
-            }
-        }
-        if viewer.status.playing {
-            ctx.request_repaint_after(Duration::from_millis(30));
-        }
-    }
-
-    /// Show the folder picker and add the chosen folders as libraries.
-    pub fn add_libraries_from_dialog(&mut self, ctx: &Context) {
-        match crate::import::pick_library_folders() {
-            Ok(folders) if !folders.is_empty() => self.add_library_folders(ctx, folders),
-            Ok(_) => {}
-            Err(e) => self.settings_notice = Some(e),
-        }
-    }
-
-    /// Add folders as libraries, save them, and refresh the index.
-    pub fn add_library_folders(&mut self, ctx: &Context, folders: Vec<PathBuf>) {
-        let mut added = 0usize;
-        for folder in folders {
-            if !folder.is_dir() {
-                continue;
-            }
-            if self
-                .roots
-                .iter()
-                .any(|root| util::path_key(root) == util::path_key(&folder))
-            {
-                continue;
-            }
-            let kind = library::detect_kind(&folder);
-            let library = Library { path: folder, kind };
-            if let Err(e) = self.store.add_library(&library) {
-                crate::logging::warn(format!("could not save the library: {e}"));
-                self.settings_notice = Some(format!("Could not save the library: {e}"));
-                continue;
-            }
-            crate::logging::info(format!(
-                "library added: {} ({})",
-                library.path.display(),
-                library.kind.label()
-            ));
-            self.libraries.push(library);
-            added += 1;
-        }
-        if added == 0 {
-            self.settings_notice = Some(
-                "No new library was added. The folder may already be in the library.".to_string(),
-            );
-            return;
-        }
-        self.refresh_roots();
-        self.update_offline_libraries();
-        self.albums_dirty = true;
-        self.settings_notice = Some(format!(
-            "Added {added} {}. The index is updating.",
-            if added == 1 { "library" } else { "libraries" }
-        ));
-        self.refresh_after_change(ctx);
-    }
-
-    /// Remove a library folder and refresh the index without its files.
-    pub fn remove_library(&mut self, path: &std::path::Path, ctx: &Context) -> Result<(), String> {
-        self.store.remove_library(path).map_err(|e| e.to_string())?;
-        let key = util::path_key(path);
-        // Close the viewer when it shows a photo from the removed library,
-        // and leave an open album that belonged to the library.
-        let viewer_removed = self.viewer.as_ref().is_some_and(|viewer| {
-            self.viewer_photo_index(viewer)
-                .and_then(|photo_index| self.photos.get(photo_index))
-                .is_some_and(|photo| library::key_is_under(&util::path_key(&photo.path), path))
-        });
-        if viewer_removed {
-            self.close_viewer();
-            self.show_import_notice(
-                ctx,
-                "The library was removed. The open photo was closed.".to_string(),
-            );
-        }
-        if self
-            .open_album
-            .as_ref()
-            .is_some_and(|(folder, _)| library::key_is_under(folder, path))
-        {
-            self.open_album = None;
-        }
-        self.libraries
-            .retain(|library| util::path_key(&library.path) != key);
-        self.refresh_roots();
-        self.update_offline_libraries();
-        self.albums_dirty = true;
-        self.refresh_after_change(ctx);
-        crate::logging::info(format!("library removed: {}", path.display()));
-        Ok(())
-    }
-
-    fn refresh_roots(&mut self) {
-        self.roots = build_roots(&self.libraries);
-    }
-
-    /// Save the theme choice and apply it at once.
-    pub fn set_theme_mode(&mut self, ctx: &Context, mode: ThemeMode) {
-        self.theme_mode = mode;
-        self.store.set_meta("theme_mode", mode.key());
-        ui::theme::apply(ctx, mode);
-    }
-
-    /// Save the renderer choice. It takes effect on the next start.
-    pub fn set_renderer_preference(&mut self, backend: GraphicsBackend) {
-        if self.renderer_preference == backend {
-            return;
-        }
-        self.renderer_preference = backend;
-        self.store.set_meta("renderer", backend.key());
-    }
-
-    /// Current sidebar status, with the tooltip text that describes it.
-    pub fn status(&self) -> AppStatus {
-        status_for(
-            self.indexing,
-            self.progress_found,
-            self.index_error.as_deref(),
-            &self.offline_libraries,
-            self.source,
-        )
-    }
-
-    /// Remember which added library folders are unavailable, for the sidebar status.
-    fn update_offline_libraries(&mut self) {
-        self.offline_libraries = self
-            .libraries
-            .iter()
-            .filter(|library| !library.path.is_dir())
-            .map(|library| library.path.to_string_lossy().into_owned())
-            .collect();
-    }
-
-    fn poll_locations(&mut self, ctx: &Context) {
-        let Some(rx) = &self.locations_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok((points, generation)) => {
-                self.locations_rx = None;
-                if generation == self.location_store.generation() {
-                    let loaded = points.len();
-                    for (key, point) in points {
-                        self.locations.entry(key).or_insert(point);
-                    }
-                    crate::logging::info(format!(
-                        "loaded {loaded} cached locations ({} ms)",
-                        crate::logging::startup_ms()
-                    ));
-                    if self.with_location_only {
-                        self.recompute_filter();
-                    }
-                    ctx.request_repaint();
-                } else {
-                    crate::logging::warn("ignored cached locations from an older database state");
-                }
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.locations_rx = None;
-            }
-        }
-    }
-
-    fn refresh_after_change(&mut self, ctx: &Context) {
-        if self.indexing {
-            self.refresh_after_index = true;
-        } else {
-            self.start_refresh(ctx);
-        }
-        ctx.request_repaint();
-    }
-
-    /// Clear the location database, then quickly read EXIF locations from the
-    /// indexed files on local drives in the background.
-    pub fn reset_location_database(&mut self, ctx: &Context) -> Result<(), String> {
-        if self.location_scanning {
-            return Err("A location scan is already running.".to_string());
-        }
-        // Invalidate any refresh that is in flight before the old rows are
-        // cleared, so its result cannot be applied after this reset.
-        self.location_store.begin_reset();
-        self.locations.clear();
-        self.recompute_filter();
-        let mut files: Vec<crate::location::LocationFile> = Vec::new();
-        for item in self.photos.iter().chain(self.videos.iter()) {
-            if !crate::location::can_have_exif_location(&item.path) {
-                continue;
-            }
-            if self.library_kind(&item.path) == Some(LibraryKind::Network)
-                || crate::cloud::is_online_only(&item.path)
-            {
-                continue;
-            }
-            files.push((item.key(), item.path.clone(), item.date_modified, item.size));
-        }
-        let store = self.location_store.clone();
-        self.start_location_scan(ctx, move |cancel| {
-            crate::location::regenerate_locations(&store, &files, cancel)
-        });
-        crate::logging::info("maintenance: started to regenerate the location database");
-        Ok(())
-    }
-
-    /// Walk all library folders (local, external and network) and read EXIF
-    /// location data from the files in the background.
-    pub fn scan_libraries_for_locations(&mut self, ctx: &Context) -> Result<(), String> {
-        if self.location_scanning {
-            return Err("A location scan is already running.".to_string());
-        }
-        let roots: Vec<PathBuf> = self
-            .roots
-            .iter()
-            .filter(|root| root.is_dir())
-            .cloned()
-            .collect();
-        if roots.is_empty() {
-            return Err("There are no library folders to scan.".to_string());
-        }
-        let store = self.location_store.clone();
-        self.start_location_scan(ctx, move |cancel| {
-            crate::location::scan_libraries_and_apply(&store, &roots, cancel)
-        });
-        crate::logging::info("maintenance: started a location scan of library folders");
-        Ok(())
-    }
-
-    fn start_location_scan<F>(&mut self, ctx: &Context, work: F)
-    where
-        F: FnOnce(&AtomicBool) -> crate::location::LocationScanDone + Send + 'static,
-    {
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.location_scan_cancel = Some(cancel.clone());
-        let (tx, rx) = channel();
-        self.location_rx = Some(rx);
-        self.location_scanning = true;
-        self.settings_notice = Some("Scanning for location data…".to_string());
-        let thread_ctx = ctx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("bunnery-location-scan".to_string())
-            .spawn(move || {
-                let done = work(&cancel);
-                let _ = tx.send(done);
-                thread_ctx.request_repaint();
-            });
-        if let Err(e) = spawned {
-            self.location_scanning = false;
-            self.location_rx = None;
-            self.location_scan_cancel = None;
-            self.settings_notice = Some(format!("Could not start the location scan: {e}"));
-        }
-        ctx.request_repaint();
-    }
-
-    fn poll_location_scan(&mut self, ctx: &Context) {
-        let Some(rx) = &self.location_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(done) => {
-                self.location_rx = None;
-                self.location_scan_cancel = None;
-                self.location_scanning = false;
-                if done.generation == self.location_store.generation() {
-                    crate::location::apply_location_points(
-                        &mut self.locations,
-                        done.replaces,
-                        done.points,
-                    );
-                    self.recompute_filter();
-                } else {
-                    crate::logging::warn(
-                        "ignored a location scan result from an older database state",
-                    );
-                }
-                let message = match done.error {
-                    Some(error) => error,
-                    None => format!(
-                        "Location scan finished: {} {} checked, {} {} found.",
-                        util::format_count(done.scanned),
-                        if done.scanned == 1 { "file" } else { "files" },
-                        util::format_count(done.found),
-                        if done.found == 1 {
-                            "location"
-                        } else {
-                            "locations"
-                        }
-                    ),
-                };
-                crate::logging::info(message.clone());
-                self.settings_notice = Some(message.clone());
-                self.show_import_notice(ctx, message);
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(200));
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.location_rx = None;
-                self.location_scan_cancel = None;
-                self.location_scanning = false;
-            }
-        }
-    }
-
-    /// Apply changed view options (tile size or grid style) and save them.
-    pub fn view_changed(&mut self, ctx: &Context) {
-        self.layout = None;
-        self.filter_generation += 1;
-        self.store.set_meta(
-            "view_mode",
-            match self.view_mode {
-                ViewMode::Square => "square",
-                ViewMode::River => "river",
-                ViewMode::Fill => "fill",
-            },
-        );
-        self.store
-            .set_meta("tile_size", &format!("{:.0}", self.tile_size));
-        ctx.request_repaint();
-    }
-
-    /// Turn grouping of identical cloud and local files on or off.
-    pub fn set_group_duplicates(&mut self, ctx: &Context, enabled: bool) {
-        if self.group_duplicates == enabled {
-            return;
-        }
-        self.group_duplicates = enabled;
-        self.store
-            .set_meta("group_duplicates", if enabled { "1" } else { "0" });
-        self.layout = None;
-        self.recompute_filter();
-        ctx.request_repaint();
-    }
-
-    /// Cloud provider of a grouped item, or `None` when it is not grouped.
-    pub fn duplicate_provider_for_key(&self, key: &str) -> Option<crate::cloud::CloudProvider> {
-        if self.group_duplicates {
-            self.duplicates
-                .group_for_key(key)
-                .map(|group| group.provider)
-        } else {
-            None
-        }
-    }
-
-    /// Preferred local photo index for a duplicate member index.
-    pub fn canonical_photo_index(&self, index: usize) -> usize {
-        if !self.group_duplicates {
-            return index;
-        }
-        let Some(photo) = self.photos.get(index) else {
-            return index;
-        };
-        let key = photo.key();
-        let canonical = self.duplicates.canonical_key(&key);
-        if canonical == key {
-            return index;
-        }
-        self.photos
-            .iter()
-            .position(|candidate| candidate.key() == canonical)
-            .unwrap_or(index)
-    }
-
-    /// Preferred local video index for a duplicate member index.
-    pub fn canonical_video_index(&self, index: usize) -> usize {
-        if !self.group_duplicates {
-            return index;
-        }
-        let Some(video) = self.videos.get(index) else {
-            return index;
-        };
-        let key = video.key();
-        let canonical = self.duplicates.canonical_key(&key);
-        if canonical == key {
-            return index;
-        }
-        self.videos
-            .iter()
-            .position(|candidate| candidate.key() == canonical)
-            .unwrap_or(index)
-    }
-
-    /// Apply the active tab, the search query and the Filter options to the
-    /// photo and video lists.
-    pub fn recompute_filter(&mut self) {
-        self.needs_refilter = false;
-        self.filter_generation += 1;
-        let query = self.query.trim().to_lowercase();
-        self.filtered.clear();
-        self.favorite_items.clear();
-        self.album_items.clear();
-        self.gallery_items.clear();
-        match self.tab {
-            Tab::Gallery => self.filtered.extend(0..self.photos.len()),
-            Tab::Local => {
-                for (index, photo) in self.photos.iter().enumerate() {
-                    if crate::cloud::provider_for(&photo.path).is_none() {
-                        self.filtered.push(index);
-                    }
-                }
-            }
-            Tab::Cloud => {
-                for (index, photo) in self.photos.iter().enumerate() {
-                    if crate::cloud::provider_for(&photo.path).is_some() {
-                        self.filtered.push(index);
-                    }
-                }
-            }
-            Tab::Favorites => {
-                for (index, photo) in self.photos.iter().enumerate() {
-                    let key = photo.key();
-                    let rating = self.ratings.get(&key).copied().unwrap_or_else(|| {
-                        if self.icloud_favorites.contains(&key)
-                            && !self.cleared_favorites.contains(&key)
-                        {
-                            Rating::Favorite
-                        } else {
-                            Rating::Unrated
-                        }
-                    });
-                    if rating == Rating::Favorite {
-                        self.filtered.push(index);
-                    }
-                }
-            }
-            Tab::Albums => {
-                if let Some((folder, _)) = &self.open_album {
-                    for (index, photo) in self.photos.iter().enumerate() {
-                        let parent = photo.path.parent().map(util::path_key).unwrap_or_default();
-                        if parent == *folder {
-                            self.filtered.push(index);
-                        }
-                    }
-                }
-            }
-            Tab::Videos | Tab::Map => {}
-        }
-        if !query.is_empty() {
-            let photos = &self.photos;
-            self.filtered
-                .retain(|&index| item_matches_query(&photos[index], &query));
-        }
-
-        let now_ms = chrono::Local::now().timestamp_millis();
-        let kind_photos = self.kind_filter != KindFilter::Videos;
-        let kind_videos = self.kind_filter != KindFilter::Photos;
-        let date_filter = self.date_filter;
-        let favorites_only = self.favorites_only;
-        let with_location_only = self.with_location_only;
-        let source_filter = self.source_filter;
-
-        let mut photo_indices = std::mem::take(&mut self.filtered);
-        if !kind_photos {
-            photo_indices.clear();
-        } else {
-            let photos = &self.photos;
-            let ratings = &self.ratings;
-            let icloud_favorites = &self.icloud_favorites;
-            let cleared_favorites = &self.cleared_favorites;
-            let locations = &self.locations;
-            let needs_key = favorites_only || with_location_only;
-            photo_indices.retain(|&index| {
-                let photo = &photos[index];
-                if !date_filter.matches(photo.timeline_time(), now_ms) {
-                    return false;
-                }
-                if needs_key {
-                    let key = photo.key();
-                    if favorites_only {
-                        let rating = ratings.get(&key).copied().unwrap_or_else(|| {
-                            if icloud_favorites.contains(&key) && !cleared_favorites.contains(&key)
-                            {
-                                Rating::Favorite
-                            } else {
-                                Rating::Unrated
-                            }
-                        });
-                        if rating != Rating::Favorite {
-                            return false;
-                        }
-                    }
-                    if with_location_only && !locations.contains_key(&key) {
-                        return false;
-                    }
-                }
-                match source_filter {
-                    SourceFilter::All => true,
-                    SourceFilter::Local => crate::cloud::provider_for(&photo.path).is_none(),
-                    SourceFilter::Cloud => crate::cloud::provider_for(&photo.path).is_some(),
-                }
-            });
-        }
-        self.filtered = photo_indices;
-
-        let include_videos = match self.tab {
-            Tab::Gallery | Tab::Videos | Tab::Favorites => true,
-            Tab::Albums => self.open_album.is_some(),
-            _ => false,
-        };
-        let mut video_indices: Vec<usize> = Vec::new();
-        if include_videos && kind_videos {
-            let videos = &self.videos;
-            let ratings = &self.ratings;
-            let icloud_favorites = &self.icloud_favorites;
-            let cleared_favorites = &self.cleared_favorites;
-            let locations = &self.locations;
-            let needs_favorite_key = self.tab == Tab::Favorites || favorites_only;
-            let needs_key = needs_favorite_key || with_location_only;
-            for (index, video) in videos.iter().enumerate() {
-                if !query.is_empty() && !item_matches_query(video, &query) {
-                    continue;
-                }
-                let key = if needs_key { Some(video.key()) } else { None };
-                let is_favorite = if needs_favorite_key {
-                    let key = key.as_deref().unwrap_or_default();
-                    ratings.get(key).copied().unwrap_or_else(|| {
-                        if icloud_favorites.contains(key) && !cleared_favorites.contains(key) {
-                            Rating::Favorite
-                        } else {
-                            Rating::Unrated
-                        }
-                    }) == Rating::Favorite
-                } else {
-                    false
-                };
-                if self.tab == Tab::Favorites && !is_favorite {
-                    continue;
-                }
-                if self.tab == Tab::Albums {
-                    // An open album holds the videos in its folder only.
-                    match &self.open_album {
-                        Some((folder, _)) => {
-                            let parent =
-                                video.path.parent().map(util::path_key).unwrap_or_default();
-                            if parent != *folder {
-                                continue;
-                            }
-                        }
-                        None => continue,
-                    }
-                }
-                if !date_filter.matches(video.timeline_time(), now_ms) {
-                    continue;
-                }
-                if favorites_only && !is_favorite {
-                    continue;
-                }
-                if with_location_only
-                    && !key
-                        .as_deref()
-                        .is_some_and(|key| locations.contains_key(key))
-                {
-                    continue;
-                }
-                let source_ok = match source_filter {
-                    SourceFilter::All => true,
-                    SourceFilter::Local => crate::cloud::provider_for(&video.path).is_none(),
-                    SourceFilter::Cloud => crate::cloud::provider_for(&video.path).is_some(),
-                };
-                if !source_ok {
-                    continue;
-                }
-                video_indices.push(index);
-            }
-        }
-        self.filtered_videos = video_indices;
-
-        // Group identical cloud/local files as one item. The preferred local
-        // file replaces every matching cloud copy in the view.
-        if self.group_duplicates && self.tab != Tab::Albums && !self.duplicates.is_empty() {
-            let mut canonical_photos: HashMap<String, usize> = HashMap::new();
-            for (index, photo) in self.photos.iter().enumerate() {
-                let key = photo.key();
-                if self.duplicates.is_canonical(&key) {
-                    canonical_photos.insert(key, index);
-                }
-            }
-            let mut canonical_videos: HashMap<String, usize> = HashMap::new();
-            for (index, video) in self.videos.iter().enumerate() {
-                let key = video.key();
-                if self.duplicates.is_canonical(&key) {
-                    canonical_videos.insert(key, index);
-                }
-            }
-            let mut seen = HashSet::new();
-            let mut collapsed_photos = Vec::with_capacity(self.filtered.len());
-            for index in self.filtered.drain(..) {
-                let key = self.photos[index].key();
-                let canonical = self.duplicates.canonical_key(&key);
-                let target = if canonical == key {
-                    index
-                } else {
-                    canonical_photos.get(canonical).copied().unwrap_or(index)
-                };
-                if seen.insert(target) {
-                    collapsed_photos.push(target);
-                }
-            }
-            self.filtered = collapsed_photos;
-            let mut seen = HashSet::new();
-            let mut collapsed_videos = Vec::with_capacity(self.filtered_videos.len());
-            for index in self.filtered_videos.drain(..) {
-                let key = self.videos[index].key();
-                let canonical = self.duplicates.canonical_key(&key);
-                let target = if canonical == key {
-                    index
-                } else {
-                    canonical_videos.get(canonical).copied().unwrap_or(index)
-                };
-                if seen.insert(target) {
-                    collapsed_videos.push(target);
-                }
-            }
-            self.filtered_videos = collapsed_videos;
-        }
-
-        let mixed_view = self.tab == Tab::Favorites
-            || self.tab == Tab::Gallery
-            || (self.tab == Tab::Albums && self.open_album.is_some());
-        if mixed_view {
-            let mut items: Vec<FavoriteItem> =
-                Vec::with_capacity(self.filtered.len() + self.filtered_videos.len());
-            items.extend(self.filtered.iter().map(|&i| FavoriteItem::Photo(i)));
-            items.extend(self.filtered_videos.iter().map(|&i| FavoriteItem::Video(i)));
-            let photos = &self.photos;
-            let videos = &self.videos;
-            items.sort_by(|a, b| {
-                let time =
-                    favorite_time(*b, photos, videos).cmp(&favorite_time(*a, photos, videos));
-                if time != std::cmp::Ordering::Equal {
-                    return time;
-                }
-                let a_name = favorite_file_name(*a, photos, videos);
-                let b_name = favorite_file_name(*b, photos, videos);
-                a_name
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .cmp(b_name.chars().flat_map(char::to_lowercase))
-            });
-            match self.tab {
-                Tab::Favorites => self.favorite_items = items,
-                Tab::Gallery => self.gallery_items = items,
-                _ => self.album_items = items,
-            }
-        }
-        let visible: HashSet<u64> = self.visible_item_ids().into_iter().collect();
-        self.selected_ids.retain(|id| visible.contains(id));
-        if self
-            .selection_anchor
-            .is_some_and(|id| !visible.contains(&id))
-        {
-            self.selection_anchor = None;
-        }
-    }
-
-    /// Ids of the items shown in the current gallery view, in display order.
-    pub fn visible_item_ids(&self) -> Vec<u64> {
-        let mixed = match self.tab {
-            Tab::Gallery => Some(&self.gallery_items),
-            Tab::Favorites => Some(&self.favorite_items),
-            Tab::Albums if self.open_album.is_some() => Some(&self.album_items),
-            _ => None,
-        };
-        if let Some(items) = mixed {
-            return items
-                .iter()
-                .map(|item| match *item {
-                    FavoriteItem::Photo(index) => self.photos[index].id(),
-                    FavoriteItem::Video(index) => self.videos[index].id(),
-                })
-                .collect();
-        }
-        match self.tab {
-            Tab::Videos => self
-                .filtered_videos
-                .iter()
-                .map(|&index| self.videos[index].id())
-                .collect(),
-            Tab::Map => Vec::new(),
-            _ => self
-                .filtered
-                .iter()
-                .map(|&index| self.photos[index].id())
-                .collect(),
-        }
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.selected_ids.clear();
-        self.selection_anchor = None;
-        self.selection_drag = None;
-    }
-
-    /// Photos and videos that are selected in the current view. A grouped
-    /// cloud item resolves to its preferred local file.
-    pub fn selected_photos(&self) -> Vec<Photo> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut selected = Vec::new();
-        for photo in self.photos.iter().chain(self.videos.iter()) {
-            if !self.selected_ids.contains(&photo.id()) {
-                continue;
-            }
-            let resolved = if self.group_duplicates {
-                let key = photo.key();
-                self.duplicates
-                    .group_for_key(&key)
-                    .and_then(|group| group.local_keys.first())
-                    .and_then(|local_key| {
-                        self.photos
-                            .iter()
-                            .chain(self.videos.iter())
-                            .find(|candidate| candidate.key() == *local_key)
-                    })
-                    .unwrap_or(photo)
-            } else {
-                photo
-            };
-            if seen.insert(resolved.key()) {
-                selected.push(resolved.clone());
-            }
-        }
-        selected
-    }
-
-    /// Toggle one item in the selection, for Alt+click or Ctrl+click.
-    pub fn toggle_select(&mut self, id: u64) {
-        if !self.selected_ids.insert(id) {
-            self.selected_ids.remove(&id);
-        }
-        self.selection_anchor = Some(id);
-    }
-
-    /// Select the range from the anchor to `id`, for Shift+click.
-    pub fn select_range(&mut self, id: u64) {
-        let order = self.visible_item_ids();
-        let Some(target) = order.iter().position(|&item| item == id) else {
-            self.selected_ids.clear();
-            self.selected_ids.insert(id);
-            self.selection_anchor = Some(id);
-            return;
-        };
-        let anchor = self
-            .selection_anchor
-            .and_then(|anchor| order.iter().position(|&item| item == anchor));
-        let Some(anchor) = anchor else {
-            self.selected_ids.clear();
-            self.selected_ids.insert(id);
-            self.selection_anchor = Some(id);
-            return;
-        };
-        let (start, end) = if anchor <= target {
-            (anchor, target)
-        } else {
-            (target, anchor)
-        };
-        self.selected_ids.clear();
-        self.selected_ids.extend(order[start..=end].iter().copied());
-        if self.selection_anchor.is_none() {
-            self.selection_anchor = Some(order[anchor]);
-        }
-    }
-
-    /// Keep the current selection when it already holds the right-clicked
-    /// item; otherwise select only that item.
-    pub fn select_for_context(&mut self, id: u64) {
-        let id = if self.group_duplicates {
-            if let Some(index) = self.photos.iter().position(|photo| photo.id() == id) {
-                let canonical = self.canonical_photo_index(index);
-                self.photos[canonical].id()
-            } else if let Some(index) = self.videos.iter().position(|video| video.id() == id) {
-                let canonical = self.canonical_video_index(index);
-                self.videos[canonical].id()
-            } else {
-                id
-            }
-        } else {
-            id
-        };
-        if !self.selected_ids.contains(&id) {
-            self.selected_ids.clear();
-            self.selected_ids.insert(id);
-            self.selection_anchor = Some(id);
-        }
-    }
-
-    pub fn selection_all_local(&self) -> bool {
-        let items = self.selected_photos();
-        !items.is_empty()
-            && items
-                .iter()
-                .all(|photo| crate::cloud::provider_for(&photo.path).is_none())
-    }
-
-    pub fn selection_all_local_files(&self) -> bool {
-        let items = self.selected_photos();
-        !items.is_empty()
-            && items.iter().all(|photo| {
-                crate::cloud::provider_for(&photo.path).is_none() && photo.path.is_file()
-            })
-    }
-
-    /// Open a photo from a tile or context menu.
-    pub fn open_photo_index(&mut self, ctx: &Context, photo_index: usize) {
-        let photo_index = self.canonical_photo_index(photo_index);
-        if photo_index >= self.photos.len() {
-            return;
-        }
-        if let Some(position) = self.filtered.iter().position(|&index| index == photo_index) {
-            self.open_viewer(ctx, position);
-        } else {
-            self.open_viewer_list(ctx, vec![photo_index], 0);
-        }
-    }
-
-    fn selected_local_file_paths(&self) -> Vec<PathBuf> {
-        self.selected_photos()
-            .into_iter()
-            .filter(|photo| {
-                crate::cloud::provider_for(&photo.path).is_none() && photo.path.is_file()
-            })
-            .map(|photo| photo.path)
-            .collect()
-    }
-
-    /// Put the selected files on the Windows clipboard for Copy or Cut.
-    pub fn context_copy_selected(&mut self, ctx: &Context, cut: bool) {
-        let paths = self.selected_local_file_paths();
-        if paths.is_empty() {
-            self.show_import_notice(
-                ctx,
-                "The selected items are not files stored on this PC.".to_string(),
-            );
-            return;
-        }
-        match crate::file_ops::copy_paths_to_clipboard(&paths, cut) {
-            Ok(()) => {
-                let verb = if cut { "Cut" } else { "Copied" };
-                self.show_import_notice(
-                    ctx,
-                    format!(
-                        "{verb} {} {} to the clipboard.",
-                        paths.len(),
-                        if paths.len() == 1 { "item" } else { "items" }
-                    ),
-                );
-            }
-            Err(e) => self.show_import_notice(ctx, format!("Could not copy the files: {e}")),
-        }
-    }
-
-    fn folder_is_indexed(&self, folder: &std::path::Path) -> bool {
-        let key = util::path_key(folder);
-        self.roots.iter().any(|root| {
-            let root = util::path_key(root);
-            key == root || key.starts_with(&format!("{root}\\"))
-        })
-    }
-
-    /// Paste files from the Windows clipboard into the open album, or into the
-    /// Pictures folder when no album is open.
-    pub fn context_paste(&mut self, ctx: &Context) {
-        let sources = match crate::file_ops::clipboard_file_paths() {
-            Ok(paths) => paths,
-            Err(e) => {
-                self.show_import_notice(ctx, format!("Could not read the clipboard: {e}"));
-                return;
-            }
-        };
-        if sources.is_empty() {
-            self.show_import_notice(ctx, "The clipboard does not contain files.".to_string());
-            return;
-        }
-        let destination = if let Some((folder, _)) = &self.open_album {
-            PathBuf::from(folder)
-        } else if let Some(pictures) = import::pictures_dir() {
-            pictures
-        } else {
-            self.show_import_notice(ctx, "Could not find your Pictures folder.".to_string());
-            return;
-        };
-        if let Err(e) = std::fs::create_dir_all(&destination) {
-            self.show_import_notice(ctx, format!("Could not create the folder: {e}"));
-            return;
-        }
-        let cut = crate::file_ops::clipboard_is_cut();
-        let mut pasted = Vec::new();
-        let mut errors = Vec::new();
-        let mut skipped = 0usize;
-        let destination_key = util::path_key(&destination);
-        for source in &sources {
-            if !source.is_file() || crate::cloud::provider_for(source).is_some() {
-                skipped += 1;
-                continue;
-            }
-            if cut
-                && source
-                    .parent()
-                    .is_some_and(|parent| util::path_key(parent) == destination_key)
-            {
-                skipped += 1;
-                continue;
-            }
-            let result = if cut {
-                crate::file_ops::move_file(source, &destination)
-            } else {
-                crate::file_ops::copy_file(source, &destination)
-            };
-            match result {
-                Ok(path) => pasted.push(path),
-                Err(e) => errors.push(format!(
-                    "{}: {e}",
-                    source
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                )),
-            }
-        }
-        if !pasted.is_empty() && self.folder_is_indexed(&destination) {
-            self.start_refresh_with_imports(ctx, pasted.clone());
-        }
-        let mut message = if !pasted.is_empty() {
-            format!(
-                "{} {} {} to {}.",
-                if cut { "Moved" } else { "Pasted" },
-                pasted.len(),
-                if pasted.len() == 1 { "item" } else { "items" },
-                destination.display()
-            )
-        } else if let Some(first) = errors.first() {
-            format!("Paste failed: {first}")
-        } else {
-            "No files were pasted.".to_string()
-        };
-        if skipped > 0 {
-            message.push_str(&format!(" Skipped {skipped}."));
-        }
-        if !errors.is_empty() {
-            crate::logging::warn(format!("paste: {}", errors[0]));
-        }
-        self.show_import_notice(ctx, message);
-    }
-
-    /// Copy the selected original files into a folder chosen by the user.
-    pub fn context_export_selected(&mut self, ctx: &Context) {
-        let paths = self.selected_local_file_paths();
-        if paths.is_empty() {
-            self.show_import_notice(
-                ctx,
-                "The selected items are not files stored on this PC.".to_string(),
-            );
-            return;
-        }
-        let folder = match import::pick_export_folder() {
-            Ok(Some(folder)) => folder,
-            Ok(None) => return,
-            Err(e) => {
-                self.show_import_notice(ctx, format!("Could not choose the export folder: {e}"));
-                return;
-            }
-        };
-        if let Err(e) = std::fs::create_dir_all(&folder) {
-            self.show_import_notice(ctx, format!("Could not create the export folder: {e}"));
-            return;
-        }
-        let mut exported = Vec::new();
-        let mut errors = Vec::new();
-        for source in &paths {
-            match crate::file_ops::copy_file(source, &folder) {
-                Ok(path) => exported.push(path),
-                Err(e) => errors.push(format!(
-                    "{}: {e}",
-                    source
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                )),
-            }
-        }
-        if !exported.is_empty() && self.folder_is_indexed(&folder) {
-            self.start_refresh_with_imports(ctx, exported.clone());
-        }
-        let message = if !exported.is_empty() {
-            format!(
-                "Exported {} {} to {}.",
-                exported.len(),
-                if exported.len() == 1 { "item" } else { "items" },
-                folder.display()
-            )
-        } else if let Some(first) = errors.first() {
-            format!("Export failed: {first}")
-        } else {
-            "No files were exported.".to_string()
-        };
-        if !errors.is_empty() {
-            crate::logging::warn(format!("export: {}", errors[0]));
-        }
-        self.show_import_notice(ctx, message);
-    }
-
-    /// Open the delete confirmation dialog for the selected local files.
-    pub fn request_delete_selected(&mut self, ctx: &Context) {
-        let photos = self.selected_photos();
-        if photos.is_empty() {
-            return;
-        }
-        if photos
-            .iter()
-            .any(|photo| crate::cloud::provider_for(&photo.path).is_some())
-        {
-            self.show_import_notice(
-                ctx,
-                "Delete is available for files stored on this PC only.".to_string(),
-            );
-            return;
-        }
-        self.delete_confirm = Some(DeleteConfirmState {
-            photos,
-            delete_from_disk: false,
-        });
-    }
-
-    /// Remove selected items from the gallery, and optionally move their files
-    /// to the Recycle Bin. Returns after the confirmation dialog is accepted.
-    pub fn confirm_delete_selected(&mut self, ctx: &Context, delete_from_disk: bool) {
-        let Some(state) = self.delete_confirm.take() else {
-            return;
-        };
-        let mut removed_keys: HashSet<String> = HashSet::new();
-        let mut hidden_keys: Vec<String> = Vec::new();
-        let mut disk_keys: Vec<String> = Vec::new();
-        let mut errors: Vec<String> = Vec::new();
-        for photo in &state.photos {
-            let key = photo.key();
-            if delete_from_disk {
-                if let Err(e) = crate::file_ops::move_to_recycle_bin(&photo.path) {
-                    errors.push(format!("{}: {e}", photo.file_name()));
-                    continue;
-                }
-                disk_keys.push(key.clone());
-            } else {
-                hidden_keys.push(key.clone());
-            }
-            removed_keys.insert(key);
-        }
-        if !hidden_keys.is_empty() {
-            for key in &hidden_keys {
-                self.hidden.insert(key.clone());
-            }
-            if let Err(e) = self.store.hide_keys(&hidden_keys) {
-                crate::logging::warn(format!("could not save hidden items: {e}"));
-            }
-        }
-        if !disk_keys.is_empty()
-            && let Err(e) = self.store.remove_entries(&disk_keys)
-        {
-            crate::logging::warn(format!("could not remove index entries: {e}"));
-        }
-        let removed = state
-            .photos
-            .iter()
-            .filter(|photo| removed_keys.contains(&photo.key()))
-            .collect::<Vec<_>>();
-        let removed_ids: HashSet<u64> = removed.iter().map(|photo| photo.id()).collect();
-        if !removed_ids.is_empty() {
-            self.map.dismiss_bubble();
-            self.photos
-                .retain(|photo| !removed_keys.contains(&photo.key()));
-            self.videos
-                .retain(|photo| !removed_keys.contains(&photo.key()));
-            self.thumb_textures
-                .retain(|id, _| !removed_ids.contains(id));
-            self.thumb_failed.retain(|id| !removed_ids.contains(id));
-            self.thumb_cloud.retain(|id| !removed_ids.contains(id));
-            self.thumb_cloud_failed
-                .retain(|id| !removed_ids.contains(id));
-            self.duplicates.retain_present(
-                &self
-                    .photos
-                    .iter()
-                    .chain(self.videos.iter())
-                    .map(Photo::key)
-                    .collect(),
-            );
-            self.selected_ids.retain(|id| !removed_ids.contains(id));
-            if self
-                .selection_anchor
-                .is_some_and(|id| removed_ids.contains(&id))
-            {
-                self.selection_anchor = None;
-            }
-            self.layout = None;
-            self.albums_dirty = true;
-            self.recompute_filter();
-            self.prune_thumbnails_now();
-        }
-        let count = removed.len();
-        let message = if errors.is_empty() {
-            if delete_from_disk {
-                format!(
-                    "Moved {count} {} to the Recycle Bin.",
-                    if count == 1 { "file" } else { "files" }
-                )
-            } else {
-                format!(
-                    "Removed {count} {} from the gallery.",
-                    if count == 1 { "item" } else { "items" }
-                )
-            }
-        } else {
-            crate::logging::warn(format!("delete: {}", errors[0]));
-            format!(
-                "Removed {count} {}; {} could not be deleted: {}",
-                if count == 1 { "item" } else { "items" },
-                errors.len(),
-                errors[0]
-            )
-        };
-        self.show_import_notice(ctx, message);
-        ctx.request_repaint();
-    }
-
-    fn prune_thumbnails_now(&self) {
-        let live: HashMap<String, (i64, u64)> = self
-            .photos
-            .iter()
-            .chain(self.videos.iter())
-            .map(|item| (item.key(), (item.date_modified, item.size)))
-            .collect();
-        self.thumbs.prune_cache(live);
-    }
-
-    pub fn set_tab(&mut self, tab: Tab) {
-        if self.tab == tab && self.open_album.is_none() {
-            return;
-        }
-        if tab != Tab::Map {
-            self.map.dismiss_bubble();
-        }
-        self.clear_selection();
-        self.tab = tab;
-        self.open_album = None;
-        self.filter_open = false;
-        self.view_open = false;
-        self.create_open = false;
-        self.recompute_filter();
-        self.scroll_generation += 1;
-        self.scroll_to_top = true;
-        self.timeline.reset(self.scroll_generation);
-    }
-
-    pub fn open_album(&mut self, key: String, name: String) {
-        self.clear_selection();
-        self.tab = Tab::Albums;
-        self.open_album = Some((key, name));
-        self.filter_open = false;
-        self.view_open = false;
-        self.create_open = false;
-        self.recompute_filter();
-        self.scroll_generation += 1;
-        self.scroll_to_top = true;
-        self.timeline.reset(self.scroll_generation);
-    }
-
-    pub fn close_album(&mut self) {
-        self.clear_selection();
-        self.open_album = None;
-        self.filter_open = false;
-        self.view_open = false;
-        self.create_open = false;
-        self.recompute_filter();
-        self.scroll_generation += 1;
-        self.scroll_to_top = true;
-        self.timeline.reset(self.scroll_generation);
-    }
-
-    fn raw_rating_of_key(&self, key: &str) -> Rating {
-        if let Some(&rating) = self.ratings.get(key) {
-            return rating;
-        }
-        // iCloud Photos keeps favorites in its own database, not in the file.
-        if self.icloud_favorites.contains(key) && !self.cleared_favorites.contains(key) {
-            return Rating::Favorite;
-        }
-        Rating::Unrated
-    }
-
-    pub fn rating_of(&self, photo: &Photo) -> Rating {
-        let key = photo.key();
-        if self.group_duplicates
-            && let Some(group) = self.duplicates.group_for_key(&key)
-        {
-            let mut fallback = Rating::Unrated;
-            for member in group.all_keys() {
-                let rating = self.raw_rating_of_key(member);
-                if rating == Rating::Favorite {
-                    return Rating::Favorite;
-                }
-                if rating != Rating::Unrated && fallback == Rating::Unrated {
-                    fallback = rating;
-                }
-            }
-            return fallback;
-        }
-        self.raw_rating_of_key(&key)
-    }
-
-    /// Mark the photo shown in the viewer as a favorite, or remove the rating.
-    pub fn toggle_favorite_current(&mut self) {
-        let Some(photo_index) = self
-            .viewer
-            .as_ref()
-            .and_then(|v| self.viewer_photo_index(v))
-        else {
-            return;
-        };
-        let current = self.rating_of(&self.photos[photo_index]);
-        let next = if current == Rating::Favorite {
-            Rating::Unrated
-        } else {
-            Rating::Favorite
-        };
-        self.set_rating_current(next);
-    }
-
-    /// Mark the photo shown in the viewer as disliked, or remove the rating.
-    pub fn toggle_dislike_current(&mut self) {
-        let Some(photo_index) = self
-            .viewer
-            .as_ref()
-            .and_then(|v| self.viewer_photo_index(v))
-        else {
-            return;
-        };
-        let current = self.rating_of(&self.photos[photo_index]);
-        let next = if current == Rating::Disliked {
-            Rating::Unrated
-        } else {
-            Rating::Disliked
-        };
-        self.set_rating_current(next);
-    }
-
-    /// Save a rating for the photo shown in the viewer. Local JPEG/TIFF photos
-    /// keep it in EXIF; cloud photos and other formats keep it in the local
-    /// database.
-    fn set_rating_current(&mut self, rating: Rating) {
-        let Some(photo_index) = self
-            .viewer
-            .as_ref()
-            .and_then(|v| self.viewer_photo_index(v))
-        else {
-            return;
-        };
-        let photo = self.photos[photo_index].clone();
-        let key = photo.key();
-        let is_local = crate::cloud::provider_for(&photo.path).is_none();
-        let exif_path =
-            (is_local && crate::rating::supports_exif(&photo.path)).then_some(photo.path.as_path());
-        self.store_rating(&key, rating, exif_path);
-    }
-
-    /// Mark a video as a favorite, or remove the rating. Videos have no EXIF
-    /// rating tag, so the rating is kept in the local database.
-    pub fn toggle_video_favorite(&mut self, video_index: usize) {
-        let Some(video) = self.videos.get(video_index) else {
-            return;
-        };
-        let current = self.rating_of(video);
-        let next = if current == Rating::Favorite {
-            Rating::Unrated
-        } else {
-            Rating::Favorite
-        };
-        let key = video.key();
-        self.store_rating(&key, next, None);
-        if self.tab == Tab::Favorites || self.favorites_only {
-            self.recompute_filter();
-        }
-    }
-
-    fn store_rating(&mut self, key: &str, rating: Rating, exif_path: Option<&std::path::Path>) {
-        let keys: Vec<String> = if self.group_duplicates {
-            self.duplicates
-                .group_for_key(key)
-                .map(|group| group.all_keys().cloned().collect())
-                .unwrap_or_else(|| vec![key.to_string()])
-        } else {
-            vec![key.to_string()]
-        };
-        for member in keys {
-            let member_exif_path = (member == key).then_some(exif_path).flatten();
-            self.store_rating_key(&member, rating, member_exif_path);
-        }
-    }
-
-    fn store_rating_key(&mut self, key: &str, rating: Rating, exif_path: Option<&std::path::Path>) {
-        if let Some(path) = exif_path
-            && let Err(e) = crate::rating::write_rating(path, rating)
-        {
-            crate::logging::warn(format!(
-                "could not write the rating to {}: {e}",
-                path.display()
-            ));
-        }
-        if rating == Rating::Unrated {
-            self.ratings.remove(key);
-        } else {
-            self.ratings.insert(key.to_string(), rating);
-        }
-        self.store.set_rating(key, rating);
-        // Removing a favorite that comes from iCloud is a local change only;
-        // remember it so the iCloud flag does not bring it back on refresh.
-        if self.icloud_favorites.contains(key) {
-            let cleared = rating == Rating::Unrated;
-            if cleared {
-                self.cleared_favorites.insert(key.to_string());
-            } else {
-                self.cleared_favorites.remove(key);
-            }
-            self.store.set_cleared(key, cleared);
-        }
-    }
-
     pub fn prepare_layout(&mut self, width: f32, now_ms: i64) {
         let key = (width.to_bits(), self.filter_generation);
         if self.layout.is_none() || self.layout_key != key {
@@ -2845,24 +1104,6 @@ impl BunneryApp {
         }
     }
 
-    /// Open a photo in the viewer with an explicit list of photos to step
-    /// through (used by map bubbles).
-    pub fn open_photo_in_viewer_list(
-        &mut self,
-        ctx: &Context,
-        photo_index: usize,
-        playlist: Vec<usize>,
-    ) {
-        if let Some(pos) = playlist.iter().position(|&index| index == photo_index) {
-            self.open_viewer_list(ctx, playlist, pos);
-        }
-    }
-
-    /// Open a video in Bunnery with an explicit playlist (used by map bubbles).
-    pub fn open_video_in_viewer_list(&mut self, ctx: &Context, playlist: Vec<Photo>, pos: usize) {
-        self.open_video_at(ctx, playlist, pos);
-    }
-
     fn poll_icloud_favorites(&mut self, ctx: &Context) {
         let Some(rx) = &self.icloud_rx else {
             return;
@@ -2897,7 +1138,7 @@ impl BunneryApp {
         }
     }
 
-    fn drain_index_events(&mut self) {
+    fn drain_index_events(&mut self, ctx: &Context) {
         type FinishedIndex = (
             Vec<Photo>,
             Vec<Photo>,
@@ -2974,14 +1215,14 @@ impl BunneryApp {
                 photos.retain(|photo| !self.hidden.contains(&photo.key()));
                 videos.retain(|video| !self.hidden.contains(&video.key()));
             }
-            let previous_viewer = self.viewer.as_ref().map(|viewer| {
-                let playlist_ids: Vec<u64> = viewer
-                    .playlist
-                    .iter()
-                    .filter_map(|&index| self.photos.get(index).map(|photo| photo.id()))
-                    .collect();
-                (playlist_ids, viewer.current_id)
-            });
+            let previous_viewer = self
+                .viewer
+                .as_ref()
+                .map(|viewer| self.viewer_nav_snapshot(&viewer.nav));
+            let previous_video_viewer = self
+                .video_viewer
+                .as_ref()
+                .map(|viewer| self.viewer_nav_snapshot(&viewer.nav));
             self.photos = photos;
             if let Some(photo) = &self.external_open
                 && !self.photos.iter().any(|p| p.key() == photo.key())
@@ -3035,39 +1276,24 @@ impl BunneryApp {
                 crate::logging::warn(format!("could not save cleared favorites: {e}"));
             }
             self.recompute_filter();
-            if let Some((playlist_ids, previous_id)) = previous_viewer {
-                let index_by_id: HashMap<u64, usize> = self
-                    .photos
-                    .iter()
-                    .enumerate()
-                    .map(|(index, photo)| (photo.id(), index))
-                    .collect();
-                let mut new_playlist: Vec<usize> = playlist_ids
-                    .iter()
-                    .filter_map(|id| index_by_id.get(id).copied())
-                    .collect();
-                if self.group_duplicates {
-                    let mut seen = HashSet::new();
-                    new_playlist = new_playlist
-                        .into_iter()
-                        .map(|index| self.canonical_photo_index(index))
-                        .filter(|&index| seen.insert(index))
-                        .collect();
-                }
-                let previous_index = index_by_id
-                    .get(&previous_id)
-                    .copied()
-                    .map(|index| self.canonical_photo_index(index));
-                let new_pos = previous_index
-                    .and_then(|target| new_playlist.iter().position(|&index| index == target));
-                match new_pos {
-                    Some(pos) => {
+            if let Some((keys, current)) = previous_viewer {
+                match self.restore_viewer_state(&keys, current) {
+                    Some((playlist, pos)) => {
                         if let Some(viewer) = self.viewer.as_mut() {
-                            viewer.playlist = new_playlist;
-                            viewer.pos = pos;
+                            viewer.nav.replace(playlist, pos);
                         }
                     }
                     None => self.viewer = None,
+                }
+            }
+            if let Some((keys, current)) = previous_video_viewer {
+                match self.restore_viewer_state(&keys, current) {
+                    Some((playlist, pos)) => {
+                        if let Some(viewer) = self.video_viewer.as_mut() {
+                            viewer.nav.replace(playlist, pos);
+                        }
+                    }
+                    None => self.close_video_viewer(ctx),
                 }
             }
             if data_changed || self.thumbs.cleanup_pending() {
@@ -3238,40 +1464,6 @@ impl BunneryApp {
         }
     }
 
-    fn touch_viewer_texture(&mut self, id: u64) {
-        self.viewer_lru.retain(|&x| x != id);
-        self.viewer_lru.push(id);
-        let current = self.viewer.as_ref().map(|v| v.current_id);
-        let evict_oldest = |lru: &mut Vec<u64>, textures: &mut HashMap<u64, TextureHandle>| {
-            if let Some(pos) = lru.iter().position(|&x| Some(x) != current) {
-                let oldest = lru.remove(pos);
-                textures.remove(&oldest);
-            }
-        };
-        while self.viewer_lru.len() > MAX_VIEWER_TEXTURES {
-            let before = self.viewer_lru.len();
-            evict_oldest(&mut self.viewer_lru, &mut self.viewer_textures);
-            if self.viewer_lru.len() == before {
-                break;
-            }
-        }
-        loop {
-            let total: usize = self
-                .viewer_textures
-                .values()
-                .map(|texture| texture.byte_size())
-                .sum();
-            if total <= MAX_VIEWER_TEXTURE_BYTES || self.viewer_lru.len() <= 1 {
-                break;
-            }
-            let before = self.viewer_lru.len();
-            evict_oldest(&mut self.viewer_lru, &mut self.viewer_textures);
-            if self.viewer_lru.len() == before {
-                break;
-            }
-        }
-    }
-
     fn evict_thumb_textures(&mut self) {
         let total_bytes = |map: &HashMap<u64, TextureEntry>| -> usize {
             map.values().map(|entry| entry.bytes).sum()
@@ -3304,458 +1496,40 @@ impl BunneryApp {
         }
     }
 
-    /// Photo index under the viewer position for the current viewer list.
-    fn viewer_photo_index(&self, viewer: &ViewerState) -> Option<usize> {
-        viewer
-            .playlist
-            .get(viewer.pos)
-            .copied()
-            .filter(|&index| index < self.photos.len())
-    }
-
-    fn viewer_photo_index_for_id(&self, id: u64) -> Option<usize> {
-        self.viewer
-            .as_ref()
-            .filter(|viewer| viewer.current_id == id)
-            .and_then(|viewer| self.viewer_photo_index(viewer))
-    }
-
-    pub fn open_viewer(&mut self, ctx: &Context, filtered_pos: usize) {
-        let playlist = self.filtered.clone();
-        self.open_viewer_list(ctx, playlist, filtered_pos);
-    }
-
-    pub fn open_viewer_list(&mut self, ctx: &Context, playlist: Vec<usize>, pos: usize) {
-        let Some(&clicked_index) = playlist.get(pos) else {
-            return;
-        };
-        let target_index = self.canonical_photo_index(clicked_index);
-        let (playlist, pos) = if self.group_duplicates {
-            let mut seen = HashSet::new();
-            let canonical_playlist: Vec<usize> = playlist
-                .into_iter()
-                .map(|index| self.canonical_photo_index(index))
-                .filter(|index| seen.insert(*index))
-                .collect();
-            let canonical_pos = canonical_playlist
-                .iter()
-                .position(|&index| index == target_index)
-                .unwrap_or(0);
-            (canonical_playlist, canonical_pos)
+    fn refresh_after_change(&mut self, ctx: &Context) {
+        if self.indexing {
+            self.refresh_after_index = true;
         } else {
-            (playlist, pos)
-        };
-        let Some(&photo_index) = playlist.get(pos) else {
-            return;
-        };
-        if photo_index >= self.photos.len() {
-            return;
+            self.start_refresh(ctx);
         }
-        self.filter_open = false;
-        self.view_open = false;
-        self.create_open = false;
-        let photo = self.photos[photo_index].clone();
-        // Read the EXIF rating again when a local photo opens, in case another
-        // app changed it since the last refresh.
-        if crate::cloud::provider_for(&photo.path).is_none()
-            && crate::rating::supports_exif(&photo.path)
-        {
-            let rating = crate::rating::read_rating(&photo.path);
-            let key = photo.key();
-            if rating == Rating::Unrated {
-                self.ratings.remove(&key);
-            } else {
-                self.ratings.insert(key.clone(), rating);
-            }
-            self.store.set_rating(&key, rating);
-        }
-        let id = photo.id();
-        self.viewer = Some(ViewerState {
-            pos,
-            playlist,
-            current_id: id,
-            zoom: 1.0,
-            pan: egui::Vec2::ZERO,
-            loading: false,
-            downloading: None,
-            error: None,
-            exif: None,
-            raw: None,
-            raw_status: None,
-            raw_show_original: false,
-            left_panel_open: util::is_raw_path(&photo.path),
-            right_panel_open: true,
-            edit: None,
-            edit_status: None,
-            edit_loading: false,
-            edit_failed: false,
-            edit_strokes: Vec::new(),
-            edit_tool: crate::image_edit::EditTool::Pen,
-            edit_color: [255, 64, 64],
-            swipe_active: false,
-            swipe_dx: 0.0,
-            wheel_acc: 0.0,
-            wheel_scroll_last: 0.0,
-            wheel_lock: false,
-            slide_dir: 0.0,
-            slide_started: 0.0,
-        });
-        self.edit_base = None;
-        self.ensure_viewer_image(ctx);
-    }
-
-    /// Drop a cached texture that contains drawing edits. Without this, the
-    /// edited image can reappear after the edits themselves are discarded.
-    fn discard_edited_texture(&mut self) {
-        let Some(viewer) = self.viewer.as_ref() else {
-            return;
-        };
-        let edited = viewer.edit.as_ref().is_some_and(|edit| edit.has_edits())
-            || !viewer.edit_strokes.is_empty();
-        if !edited {
-            return;
-        }
-        let id = viewer.current_id;
-        self.viewer_textures.remove(&id);
-        self.viewer_lru.retain(|&x| x != id);
-    }
-
-    pub fn close_viewer(&mut self) {
-        self.discard_edited_texture();
-        self.viewer = None;
-        self.raw_base = None;
-        self.edit_base = None;
-        // Favorites may have changed while the viewer was open.
-        if self.tab == Tab::Favorites || self.favorites_only {
-            self.recompute_filter();
-        }
-    }
-
-    fn ensure_viewer_image(&mut self, ctx: &Context) {
-        let photo_index = self
-            .viewer
-            .as_ref()
-            .and_then(|viewer| self.viewer_photo_index(viewer));
-        let unavailable = photo_index
-            .and_then(|photo_index| self.photos.get(photo_index))
-            .and_then(|photo| self.unavailable_message(&photo.path));
-        let Some(viewer) = self.viewer.as_mut() else {
-            return;
-        };
-        let Some(photo_index) = photo_index else {
-            return;
-        };
-        let photo = &self.photos[photo_index];
-        let id = photo.id();
-        let same = viewer.current_id == id;
-        viewer.current_id = id;
-        if viewer.exif.is_none() && !crate::cloud::is_online_only(&photo.path) {
-            viewer.exif = Some(crate::exif_info::read(&photo.path));
-        }
-        let is_raw = util::is_raw_path(&photo.path);
-        if is_raw {
-            if viewer.raw.is_none() {
-                viewer.raw = Some(crate::raw_develop::RawAdjustments::default());
-            }
-        } else {
-            viewer.raw = None;
-        }
-
-        if self.viewer_textures.contains_key(&id) {
-            let need_raw_base = is_raw
-                && self
-                    .raw_base
-                    .as_ref()
-                    .is_none_or(|(base_id, _)| *base_id != id);
-            if !need_raw_base {
-                viewer.loading = false;
-                viewer.error = None;
-                self.touch_viewer_texture(id);
-                return;
-            }
-        }
-        if same && viewer.loading {
-            return;
-        }
-        if let Some(message) = unavailable {
-            viewer.loading = false;
-            viewer.downloading = None;
-            viewer.error = Some(message);
-            ctx.request_repaint();
-            return;
-        }
-        viewer.loading = true;
-        viewer.error = None;
-        // Lazy cloud loading: an online-only photo is downloaded when opened.
-        viewer.downloading = if crate::cloud::is_online_only(&photo.path) {
-            Some(
-                crate::cloud::provider_for(&photo.path)
-                    .unwrap_or(crate::cloud::CloudProvider::Other),
-            )
-        } else {
-            None
-        };
-        self.viewer_loader.request(id, photo.path.clone());
         ctx.request_repaint();
     }
 
-    pub fn step_viewer(&mut self, ctx: &Context, delta: i32) {
-        let (target, old_id, old_edited) = {
-            let Some(viewer) = self.viewer.as_ref() else {
-                return;
-            };
-            let target = viewer.pos as i64 + delta as i64;
-            if target < 0 || target as usize >= viewer.playlist.len() {
-                return;
-            }
-            let edited = viewer.edit.as_ref().is_some_and(|edit| edit.has_edits())
-                || !viewer.edit_strokes.is_empty();
-            (target as usize, viewer.current_id, edited)
-        };
-        if old_edited {
-            self.viewer_textures.remove(&old_id);
-            self.viewer_lru.retain(|&x| x != old_id);
-        }
-        let Some(viewer) = self.viewer.as_mut() else {
-            return;
-        };
-        viewer.pos = target;
-        viewer.zoom = 1.0;
-        viewer.pan = egui::Vec2::ZERO;
-        viewer.current_id = 0;
-        viewer.loading = true;
-        viewer.downloading = None;
-        viewer.error = None;
-        viewer.exif = None;
-        viewer.raw = None;
-        viewer.raw_status = None;
-        viewer.raw_show_original = false;
-        viewer.edit = None;
-        viewer.edit_status = None;
-        viewer.edit_loading = false;
-        viewer.edit_failed = false;
-        viewer.edit_strokes.clear();
-        viewer.edit_tool = crate::image_edit::EditTool::Pen;
-        viewer.edit_color = [255, 64, 64];
-        viewer.swipe_active = false;
-        viewer.swipe_dx = 0.0;
-        viewer.wheel_acc = 0.0;
-        viewer.wheel_lock = false;
-        viewer.slide_dir = delta.signum() as f32;
-        viewer.slide_started = ctx.input(|i| i.time);
-        self.edit_base = None;
-        self.raw_base = None;
-        self.ensure_viewer_image(ctx);
+    /// Save the theme choice and apply it at once.
+    pub fn set_theme_mode(&mut self, ctx: &Context, mode: ThemeMode) {
+        self.theme_mode = mode;
+        self.store.set_meta("theme_mode", mode.key());
+        ui::theme::apply(ctx, mode);
     }
 
-    /// Rebuild the viewer texture after a RAW develop slider changes or the
-    /// before/after toggle changes.
-    pub fn update_raw_preview(&mut self, ctx: &Context) {
-        let Some((id, base)) = self.raw_base.as_ref() else {
+    /// Save the renderer choice. It takes effect on the next start.
+    pub fn set_renderer_preference(&mut self, backend: GraphicsBackend) {
+        if self.renderer_preference == backend {
             return;
-        };
-        let id = *id;
-        let show_original = self
-            .viewer
-            .as_ref()
-            .is_some_and(|viewer| viewer.raw_show_original);
-        let adj = self
-            .viewer
-            .as_ref()
-            .and_then(|viewer| viewer.raw.clone())
-            .unwrap_or_default();
-        let image = if show_original || adj.is_default() {
-            base.clone()
-        } else {
-            crate::raw_develop::apply(base, &adj)
-        };
-        let texture = ctx.load_texture(
-            format!("view-raw-{id:016x}-{}", self.frame),
-            image,
-            TextureOptions::LINEAR,
-        );
-        self.viewer_textures.insert(id, texture);
-        self.touch_viewer_texture(id);
+        }
+        self.renderer_preference = backend;
+        self.store.set_meta("renderer", backend.key());
     }
 
-    /// Create the drawing edit state from the loaded base image, if needed.
-    pub fn ensure_edit_state(&mut self, ctx: &Context) -> bool {
-        let current_id = {
-            let Some(viewer) = self.viewer.as_ref() else {
-                return false;
-            };
-            if viewer.edit.is_some() {
-                return true;
-            }
-            viewer.current_id
-        };
-        let Some((base_id, base)) = self.edit_base.take() else {
-            return false;
-        };
-        if base_id != current_id {
-            return false;
-        }
-        let (strokes, tool, color) = self
-            .viewer
-            .as_mut()
-            .map(|viewer| {
-                (
-                    std::mem::take(&mut viewer.edit_strokes),
-                    viewer.edit_tool,
-                    viewer.edit_color,
-                )
-            })
-            .unwrap_or((Vec::new(), crate::image_edit::EditTool::Pen, [255, 64, 64]));
-        let restored = !strokes.is_empty();
-        let mut state = crate::image_edit::EditState::new(base);
-        state.tool = tool;
-        state.set_color_rgb(color);
-        if restored {
-            state.restore_strokes(strokes);
-            self.update_edit_texture(ctx, &state, None);
-        }
-        let Some(viewer) = self.viewer.as_mut() else {
-            return false;
-        };
-        if viewer.current_id != current_id {
-            return false;
-        }
-        viewer.edit = Some(state);
-        true
-    }
-
-    /// Load the current photo again when the Edit panel needs a base image.
-    pub fn request_edit_base(&mut self, ctx: &Context) {
-        let Some(viewer) = self.viewer.as_ref() else {
-            return;
-        };
-        let id = viewer.current_id;
-        if viewer.edit.is_some() || viewer.edit_loading || viewer.edit_failed || viewer.loading {
-            return;
-        }
-        if self
-            .edit_base
-            .as_ref()
-            .is_some_and(|(base_id, _)| *base_id == id)
-        {
-            return;
-        }
-        let Some(&photo_index) = self.filtered.get(viewer.pos) else {
-            return;
-        };
-        let Some(photo) = self.photos.get(photo_index) else {
-            return;
-        };
-        if !util::is_editable_image_path(&photo.path) || crate::cloud::is_online_only(&photo.path) {
-            return;
-        }
-        let path = photo.path.clone();
-        if let Some(message) = self.unavailable_message(&path) {
-            if let Some(viewer) = self.viewer.as_mut()
-                && viewer.current_id == id
-            {
-                viewer.edit_failed = true;
-                viewer.edit_status = Some(message);
-            }
-            return;
-        }
-        if let Some(viewer) = self.viewer.as_mut() {
-            if viewer.current_id != id {
-                return;
-            }
-            viewer.edit_loading = true;
-        }
-        self.viewer_loader.request(id, path);
-        ctx.request_repaint();
-    }
-
-    /// Update the viewer texture after a drawing edit changes pixels.
-    pub fn update_edit_texture(
-        &mut self,
-        ctx: &Context,
-        edit: &crate::image_edit::EditState,
-        dirty: Option<[usize; 4]>,
-    ) {
-        let Some(id) = self.viewer.as_ref().map(|viewer| viewer.current_id) else {
-            return;
-        };
-        let [width, height] = edit.edited.resolution();
-        if let Some([x0, y0, x1, y1]) = dirty {
-            let x0 = x0.min(width);
-            let y0 = y0.min(height);
-            let x1 = x1.min(width);
-            let y1 = y1.min(height);
-            if x1 > x0 && y1 > y0 {
-                let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
-                let source = edit.edited.pixels();
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        pixels.push(source[y * width + x]);
-                    }
-                }
-                let sub = ColorImage::new([x1 - x0, y1 - y0], pixels);
-                if let Some(texture) = self.viewer_textures.get_mut(&id) {
-                    texture.set_partial([x0, y0], sub, TextureOptions::LINEAR);
-                    self.touch_viewer_texture(id);
-                    return;
-                }
-            }
-        }
-        let texture = ctx.load_texture(
-            format!("view-edit-{id:016x}-{}", self.frame),
-            edit.edited.clone(),
-            TextureOptions::LINEAR,
-        );
-        self.viewer_textures.insert(id, texture);
-        self.touch_viewer_texture(id);
-    }
-
-    /// Save the edited image as a JPEG or PNG copy next to the original.
-    pub fn export_edited_image(
-        &self,
-        photo: &Photo,
-        format: crate::raw_develop::ExportFormat,
-        edit: &crate::image_edit::EditState,
-    ) -> Result<PathBuf, String> {
-        crate::raw_develop::save_image_copy(&edit.edited, &photo.path, format)
-    }
-
-    /// Save the adjusted RAW preview as a JPEG or PNG copy next to the original.
-    pub fn export_raw_preview(
-        &mut self,
-        photo: &Photo,
-        format: crate::raw_develop::ExportFormat,
-    ) -> Result<PathBuf, String> {
-        let Some((base_id, base)) = self.raw_base.as_ref() else {
-            return Err("the RAW preview is not ready yet".to_string());
-        };
-        if *base_id != photo.id() {
-            return Err("the RAW preview is not ready yet".to_string());
-        }
-        let adj = self
-            .viewer
-            .as_ref()
-            .and_then(|viewer| viewer.raw.clone())
-            .unwrap_or_default();
-        crate::raw_develop::save_copy(base, &adj, &photo.path, format)
-    }
-
-    pub fn zoom_viewer(&mut self, factor: f32) {
-        if let Some(viewer) = self.viewer.as_mut() {
-            let zoom = (viewer.zoom * factor).clamp(1.0, 8.0);
-            viewer.zoom = zoom;
-            if zoom <= 1.0001 {
-                viewer.zoom = 1.0;
-                viewer.pan = egui::Vec2::ZERO;
-            }
-        }
-    }
-
-    pub fn reset_viewer_zoom(&mut self) {
-        if let Some(viewer) = self.viewer.as_mut() {
-            viewer.zoom = 1.0;
-            viewer.pan = egui::Vec2::ZERO;
-        }
+    /// Current sidebar status, with the tooltip text that describes it.
+    pub fn status(&self) -> AppStatus {
+        status_for(
+            self.indexing,
+            self.progress_found,
+            self.index_error.as_deref(),
+            &self.offline_libraries,
+            self.source,
+        )
     }
 }
 
@@ -3889,12 +1663,22 @@ impl eframe::App for BunneryApp {
         }
         self.window_focused = focused;
         self.frame += 1;
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if !dropped_paths.is_empty() {
+            self.import_dropped_paths(&ctx, dropped_paths);
+        }
         self.poll_icloud_favorites(&ctx);
         self.poll_locations(&ctx);
         self.poll_import(&ctx);
         self.poll_location_scan(&ctx);
         self.poll_screenshot(&ctx);
-        self.drain_index_events();
+        self.drain_index_events(&ctx);
         if self.refresh_after_index && !self.indexing {
             let paths = std::mem::take(&mut self.pending_import_paths);
             self.start_refresh_with_imports(&ctx, paths);
@@ -4040,7 +1824,29 @@ fn status_for(
 
 #[cfg(test)]
 mod tests {
+    use super::viewer::ViewerNavigation;
     use super::*;
+
+    #[test]
+    fn viewer_navigation_keeps_playlist_position_and_transition_state_together() {
+        let mut nav =
+            ViewerNavigation::new(vec![ViewerItem::Photo(0), ViewerItem::Video(1)], 0, 0.0);
+        assert_eq!(nav.current(), Some(ViewerItem::Photo(0)));
+        nav.go_to(1, 1.0);
+        assert_eq!(nav.current(), Some(ViewerItem::Video(1)));
+        let (offset, active) = nav.slide.update(1.0, 400.0, true);
+        assert_eq!((offset, active), (400.0, true));
+        nav.replace(vec![ViewerItem::Video(2), ViewerItem::Photo(3)], 1);
+        assert_eq!(nav.current(), Some(ViewerItem::Photo(3)));
+        nav.pos = 99;
+        assert_eq!(nav.current_clamped(), Some(ViewerItem::Photo(3)));
+        assert_eq!(nav.pos, 1);
+        let stepped = nav.for_step(0, -1.0);
+        assert_eq!(stepped.current(), Some(ViewerItem::Video(2)));
+        assert_eq!(nav.pos, 1);
+        let mut empty = ViewerNavigation::new(Vec::new(), 4, 0.0);
+        assert_eq!(empty.current_clamped(), None);
+    }
 
     #[test]
     fn status_reports_scanning_and_index_errors() {

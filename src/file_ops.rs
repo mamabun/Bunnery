@@ -236,6 +236,210 @@ pub fn clipboard_is_cut() -> bool {
     }
 }
 
+/// Start a native Windows file drag. The call runs the OLE drag loop until the
+/// user drops the files or cancels, so other apps receive the files on release.
+pub fn start_file_drag(paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("There are no files to drag.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::mem::ManuallyDrop;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
+            E_NOTIMPL, GlobalFree, HGLOBAL, OLE_E_ADVISENOTSUPPORTED, POINT, S_OK,
+        };
+        use windows::Win32::System::Com::{
+            DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+            IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+        };
+        use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+        use windows::Win32::System::Ole::{
+            DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource,
+            IDropSource_Impl, OleInitialize, OleUninitialize,
+        };
+        use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+        use windows::Win32::UI::Shell::{DROPFILES, SHCreateStdEnumFmtEtc};
+        use windows::core::{BOOL, Error, HRESULT, Ref, Result, implement};
+
+        const HDROP: FORMATETC = FORMATETC {
+            cfFormat: CF_HDROP as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+
+        fn is_hdrop(format: *const FORMATETC) -> bool {
+            unsafe { format.as_ref() }.is_some_and(|format| {
+                format.cfFormat == HDROP.cfFormat
+                    && format.dwAspect == HDROP.dwAspect
+                    && format.tymed & HDROP.tymed != 0
+            })
+        }
+
+        fn hdrop_file_list(paths: &[PathBuf]) -> Vec<u16> {
+            let mut files = Vec::new();
+            for path in paths {
+                files.extend(path.as_os_str().encode_wide());
+                files.push(0);
+            }
+            files.push(0);
+            files
+        }
+
+        #[implement(IDropSource)]
+        struct DropSource;
+
+        impl IDropSource_Impl for DropSource_Impl {
+            fn QueryContinueDrag(&self, escape_pressed: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+                if escape_pressed.as_bool() {
+                    DRAGDROP_S_CANCEL
+                } else if keys & MK_LBUTTON == MODIFIERKEYS_FLAGS(0) {
+                    DRAGDROP_S_DROP
+                } else {
+                    S_OK
+                }
+            }
+
+            fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
+                DRAGDROP_S_USEDEFAULTCURSORS
+            }
+        }
+
+        #[implement(IDataObject)]
+        struct FileDataObject {
+            /// Wide, double-NUL-terminated file list after the DROPFILES header.
+            files: Vec<u16>,
+        }
+
+        impl FileDataObject {
+            fn hdrop(&self) -> Result<HGLOBAL> {
+                let header = std::mem::size_of::<DROPFILES>();
+                let size = header + std::mem::size_of_val(self.files.as_slice());
+                unsafe {
+                    let handle = GlobalAlloc(GHND, size)?;
+                    let block = GlobalLock(handle).cast::<u8>();
+                    if block.is_null() {
+                        let error = Error::from_thread();
+                        let _ = GlobalFree(Some(handle));
+                        return Err(error);
+                    }
+                    block.cast::<DROPFILES>().write_unaligned(DROPFILES {
+                        pFiles: header as u32,
+                        pt: POINT { x: 0, y: 0 },
+                        fNC: BOOL(0),
+                        fWide: BOOL(1),
+                    });
+                    std::ptr::copy_nonoverlapping(
+                        self.files.as_ptr().cast::<u8>(),
+                        block.add(header),
+                        size - header,
+                    );
+                    let _ = GlobalUnlock(handle);
+                    Ok(handle)
+                }
+            }
+        }
+
+        impl IDataObject_Impl for FileDataObject_Impl {
+            fn GetData(&self, format: *const FORMATETC) -> Result<STGMEDIUM> {
+                if !is_hdrop(format) {
+                    return Err(DV_E_FORMATETC.into());
+                }
+                Ok(STGMEDIUM {
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    u: STGMEDIUM_0 {
+                        hGlobal: self.hdrop()?,
+                    },
+                    pUnkForRelease: ManuallyDrop::new(None),
+                })
+            }
+
+            fn GetDataHere(&self, format: *const FORMATETC, _medium: *mut STGMEDIUM) -> Result<()> {
+                if is_hdrop(format) {
+                    return Err(DV_E_FORMATETC.into());
+                }
+                Err(E_NOTIMPL.into())
+            }
+
+            fn QueryGetData(&self, format: *const FORMATETC) -> HRESULT {
+                if is_hdrop(format) {
+                    S_OK
+                } else {
+                    DV_E_FORMATETC
+                }
+            }
+
+            fn GetCanonicalFormatEtc(
+                &self,
+                _format: *const FORMATETC,
+                _canonical: *mut FORMATETC,
+            ) -> HRESULT {
+                E_NOTIMPL
+            }
+
+            fn SetData(
+                &self,
+                _format: *const FORMATETC,
+                _medium: *const STGMEDIUM,
+                _release: BOOL,
+            ) -> Result<()> {
+                Err(E_NOTIMPL.into())
+            }
+
+            fn EnumFormatEtc(&self, direction: u32) -> Result<IEnumFORMATETC> {
+                if direction != DATADIR_GET.0 as u32 {
+                    return Err(E_NOTIMPL.into());
+                }
+                unsafe { SHCreateStdEnumFmtEtc(&[HDROP]) }
+            }
+
+            fn DAdvise(
+                &self,
+                _format: *const FORMATETC,
+                _advf: u32,
+                _sink: Ref<IAdviseSink>,
+            ) -> Result<u32> {
+                Err(OLE_E_ADVISENOTSUPPORTED.into())
+            }
+
+            fn DUnadvise(&self, _connection: u32) -> Result<()> {
+                Err(OLE_E_ADVISENOTSUPPORTED.into())
+            }
+
+            fn EnumDAdvise(&self) -> Result<IEnumSTATDATA> {
+                Err(OLE_E_ADVISENOTSUPPORTED.into())
+            }
+        }
+
+        unsafe { OleInitialize(None) }
+            .map_err(|e| format!("could not start the file drag: {e}"))?;
+        let result: Result<()> = {
+            let data: IDataObject = FileDataObject {
+                files: hdrop_file_list(paths),
+            }
+            .into();
+            let source: IDropSource = DropSource.into();
+            let mut effect = DROPEFFECT_NONE;
+            let status = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+            if status == DRAGDROP_S_DROP || status == DRAGDROP_S_CANCEL {
+                Ok(())
+            } else {
+                Err(Error::from_hresult(status))
+            }
+        };
+        unsafe { OleUninitialize() };
+        result.map_err(|e| format!("could not drag the files: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        Err("File drag is only available on Windows.".to_string())
+    }
+}
+
 /// Read Unicode text from the Windows clipboard, for focused text fields.
 pub fn clipboard_text() -> Option<String> {
     #[cfg(windows)]

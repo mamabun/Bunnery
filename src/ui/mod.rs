@@ -1,6 +1,8 @@
 pub mod gallery;
 pub mod icons;
 pub mod settings;
+pub mod slide;
+pub mod swipe;
 pub mod theme;
 pub mod timeline;
 pub mod video_viewer;

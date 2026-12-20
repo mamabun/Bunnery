@@ -13,9 +13,8 @@ use egui::{
     TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
-use crate::app::BunneryApp;
+use crate::app::{BunneryApp, ViewerItem};
 use crate::location::GeoPoint;
-use crate::model::Photo;
 use crate::ui::theme;
 use crate::util;
 
@@ -160,7 +159,7 @@ fn fetch_tile_bytes(key: TileKey) -> Result<Vec<u8>, String> {
     let path = format!("/{}/{}/{}.png", key.0, key.1, key.2);
     http_get(
         &path,
-        "Bunnery/0.1 (Windows photo gallery; OpenStreetMap map view)",
+        "Bunnery/1.0.1 (Windows photo gallery; OpenStreetMap map view)",
     )
 }
 
@@ -370,12 +369,8 @@ enum MapAction {
         point: GeoPoint,
     },
     CloseBubble,
-    OpenPhoto {
-        photo_index: usize,
-        playlist: Vec<usize>,
-    },
-    OpenVideo {
-        playlist: Vec<Photo>,
+    OpenMedia {
+        playlist: Vec<ViewerItem>,
         pos: usize,
     },
 }
@@ -1224,37 +1219,19 @@ pub fn show(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui) {
             }
 
             if let Some(marker) = clicked_marker {
-                match marker {
-                    MapMarker::Photo(index) => {
-                        let playlist: Vec<usize> = panel_items
-                            .iter()
-                            .filter_map(|item| match item {
-                                MapMarker::Photo(photo_index) => Some(*photo_index),
-                                _ => None,
-                            })
-                            .collect();
-                        action = MapAction::OpenPhoto {
-                            photo_index: index,
-                            playlist,
-                        };
-                    }
-                    MapMarker::Video(index) => {
-                        let mut playlist: Vec<Photo> = Vec::new();
-                        let mut pos = 0usize;
-                        for item in &panel_items {
-                            if let MapMarker::Video(video_index) = item {
-                                if *video_index == index {
-                                    pos = playlist.len();
-                                }
-                                if let Some(video) = app.videos.get(*video_index) {
-                                    playlist.push(video.clone());
-                                }
-                            }
-                        }
-                        if !playlist.is_empty() {
-                            action = MapAction::OpenVideo { playlist, pos };
-                        }
-                    }
+                let clicked = match marker {
+                    MapMarker::Photo(index) => ViewerItem::Photo(index),
+                    MapMarker::Video(index) => ViewerItem::Video(index),
+                };
+                let playlist: Vec<ViewerItem> = panel_items
+                    .iter()
+                    .map(|item| match *item {
+                        MapMarker::Photo(index) => ViewerItem::Photo(index),
+                        MapMarker::Video(index) => ViewerItem::Video(index),
+                    })
+                    .collect();
+                if let Some(pos) = playlist.iter().position(|&entry| entry == clicked) {
+                    action = MapAction::OpenMedia { playlist, pos };
                 }
             }
         }
@@ -1332,11 +1309,7 @@ pub fn show(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui) {
             app.map.dismiss_bubble();
             ctx.request_repaint();
         }
-        MapAction::OpenPhoto {
-            photo_index,
-            playlist,
-        } => app.open_photo_in_viewer_list(ctx, photo_index, playlist),
-        MapAction::OpenVideo { playlist, pos } => app.open_video_in_viewer_list(ctx, playlist, pos),
+        MapAction::OpenMedia { playlist, pos } => app.open_viewer_playlist(ctx, playlist, pos),
     }
 
     if !markers.is_empty() {

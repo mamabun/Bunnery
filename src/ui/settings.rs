@@ -84,9 +84,7 @@ const HEADER_HEIGHT: f32 = 66.0;
 
 /// Show the Settings floating panel beside the sidebar while `app.settings_open` is true.
 pub fn show(app: &mut BunneryApp, ctx: &egui::Context) {
-    let now = ctx.input(|i| i.time);
-    let dt = (now - app.settings_last_frame).clamp(0.0, 0.05) as f32;
-    app.settings_last_frame = now;
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
     let target = if app.settings_open { 1.0 } else { 0.0 };
     let factor = 1.0 - (-dt * 14.0).exp();
     app.settings_progress += (target - app.settings_progress) * factor;
@@ -119,11 +117,13 @@ pub fn show(app: &mut BunneryApp, ctx: &egui::Context) {
     let rect =
         egui::Rect::from_min_size(pos2(left + slide, screen.top() + 12.0), vec2(width, height));
     let visible = rect.intersect(screen);
+    let interactive = app.settings_open;
 
     egui::Area::new(Id::unique("settings_panel"))
         .order(egui::Order::Foreground)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
+            ui.set_opacity(ease);
             // Cover only the panel, so the sidebar settings icon stays clickable.
             // The click sense also stops photo tiles behind the panel from opening.
             let _ = ui.allocate_exact_size(rect.size(), Sense::click());
@@ -136,7 +136,9 @@ pub fn show(app: &mut BunneryApp, ctx: &egui::Context) {
                 "Settings",
                 "Bunnery preferences",
             );
-            if theme::close_button(ui, close_rect, Id::unique("settings_close"), "Close") {
+            let close_clicked =
+                theme::close_button(ui, close_rect, Id::unique("settings_close"), "Close");
+            if interactive && close_clicked {
                 app.settings_open = false;
                 app.settings_confirm = None;
             }
@@ -195,7 +197,8 @@ pub fn show(app: &mut BunneryApp, ctx: &egui::Context) {
                     galley,
                     color,
                 );
-                if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                let clicked = response.on_hover_cursor(CursorIcon::PointingHand).clicked();
+                if interactive && clicked {
                     app.settings_tab = tab;
                     app.settings_confirm = None;
                 }
@@ -212,6 +215,12 @@ pub fn show(app: &mut BunneryApp, ctx: &egui::Context) {
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             child.set_clip_rect(body_rect.intersect(visible));
+            // Block interaction while the panel fades out, without dimming it
+            // further than the closing fade.
+            child.visuals_mut().disabled_alpha = 1.0;
+            if !interactive {
+                child.disable();
+            }
             egui::ScrollArea::vertical()
                 .id_salt(app.settings_tab.label())
                 .auto_shrink([false, false])

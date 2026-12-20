@@ -1,6 +1,6 @@
 [package]
 name = "bunnery-installer"
-version = "0.1.0"
+version = "1.0.1"
 edition = "2021"
 
 [lib]
@@ -24,8 +24,8 @@ dpi-aware = "permonitorv2"
 supported-os = ["10"]
 product-name = "Bunnery"
 company-name = "Bunnery"
-file-version = "0.1.0.0"
-product-version = "0.1.0.0"
+file-version = "1.0.1.0"
+product-version = "1.0.1.0"
 legal-copyright = "Copyright (c) 2026 Bunnery"
 
 [package.metadata.installrs.installer]

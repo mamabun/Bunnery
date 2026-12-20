@@ -35,20 +35,30 @@ pub fn destination_dir() -> Option<PathBuf> {
     pictures_dir().map(|pictures| pictures.join("Imported"))
 }
 
-/// Check that a source folder can be imported into the destination folder.
+/// Check that a source file or folder can be imported into the destination
+/// folder.
 pub fn check_source(source: &Path, destination: &Path) -> Result<(), String> {
-    if !source.is_dir() {
-        return Err(format!("{} is not a folder.", source.display()));
-    }
-    if crate::cloud::provider_for(source).is_some() {
-        return Err("Choose a folder outside cloud storage.".to_string());
+    if !source.exists() {
+        return Err(format!("{} does not exist.", source.display()));
     }
     let src = util::path_key(source);
     let dst = util::path_key(destination);
     let src = src.trim_end_matches('\\');
     let dst = dst.trim_end_matches('\\');
-    let src_prefix = format!("{src}\\");
     let dst_prefix = format!("{dst}\\");
+    if source.is_file() {
+        if src == dst || src.starts_with(&dst_prefix) {
+            return Err("Choose a file outside your Pictures\\Imported folder.".to_string());
+        }
+        return Ok(());
+    }
+    if !source.is_dir() {
+        return Err(format!("{} is not a file or folder.", source.display()));
+    }
+    if crate::cloud::provider_for(source).is_some() {
+        return Err("Choose a folder outside cloud storage.".to_string());
+    }
+    let src_prefix = format!("{src}\\");
     if dst == src || dst.starts_with(&src_prefix) {
         return Err(
             "Choose a folder other than your Pictures folder (or a folder that contains it)."
@@ -71,6 +81,12 @@ fn collect_files(
         if let Err(e) = check_source(source, destination) {
             crate::logging::warn(format!("import: {} skipped: {e}", source.display()));
             errors.push(e);
+            continue;
+        }
+        if source.is_file() {
+            if util::is_image_path(source) || util::is_video_path(source) {
+                files.push(source.to_path_buf());
+            }
             continue;
         }
         let walker = WalkDir::new(source)
@@ -387,6 +403,31 @@ mod tests {
         assert!(destination.join("a (2).jpg").is_file());
         assert!(destination.join("a (3).jpg").is_file());
         assert!(destination.join("clip (1).mp4").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn imports_dropped_files_and_folders_together() {
+        let root = temp_dir("dropped");
+        let folder = root.join("DCIM");
+        let destination = root.join("Pictures").join("Imported");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("clip.mp4"), b"video").unwrap();
+        let standalone = root.join("photo.jpg");
+        std::fs::write(&standalone, b"jpeg").unwrap();
+        let note = root.join("note.txt");
+        std::fs::write(&note, b"ignore").unwrap();
+
+        let (tx, rx) = channel();
+        run_import(vec![folder, standalone, note], destination.clone(), &tx);
+        drop(tx);
+        let summary = summary_from(rx.iter().collect()).expect("finished");
+        assert_eq!(summary.copied, 2);
+        assert_eq!(summary.failed, 0);
+        assert!(destination.join("clip.mp4").is_file());
+        assert!(destination.join("photo.jpg").is_file());
+        assert!(!destination.join("note.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

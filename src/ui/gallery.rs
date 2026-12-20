@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Painter, Rect, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
@@ -5,7 +7,7 @@ use egui::{
 
 use crate::app::{
     AlbumCover, AlbumInfo, AppHealth, BunneryApp, DEFAULT_TILE_SIZE, DateFilter, FavoriteItem,
-    KindFilter, SelectionDrag, SourceFilter, Tab, ViewMode,
+    KindFilter, SelectionDrag, SelectionDragStage, SourceFilter, Tab, TouchTileMenu, ViewMode,
 };
 use crate::cloud::{self, CloudProvider};
 use crate::model::Photo;
@@ -19,6 +21,8 @@ const GAP: f32 = 8.0;
 const HEADER_H: f32 = 46.0;
 const TOP_PAD: f32 = 0.0;
 const BOTTOM_PAD: f32 = 48.0;
+/// How long a finger must stay still before touch selection starts.
+const TOUCH_SELECT_HOLD: f64 = 0.25;
 
 #[derive(Clone)]
 pub struct HeaderLabel {
@@ -613,6 +617,15 @@ pub fn show(app: &mut BunneryApp, ui: &mut Ui) {
         app.create_open = false;
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        && app.touch_selection_mode
+        && app.delete_confirm.is_none()
+        && !app.settings_open
+        && !popup_was_open
+    {
+        app.clear_selection();
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
     if app.tab == Tab::Albums {
         app.ensure_albums();
     }
@@ -731,9 +744,7 @@ pub fn sidebar_width(progress: f32) -> f32 {
 }
 
 fn update_sidebar_animation(app: &mut BunneryApp, ctx: &egui::Context) -> f32 {
-    let now = ctx.input(|i| i.time);
-    let dt = (now - app.sidebar_last_frame).clamp(0.0, 0.05) as f32;
-    app.sidebar_last_frame = now;
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
     let target = if app.sidebar_expanded { 1.0 } else { 0.0 };
     let factor = 1.0 - (-dt * 14.0).exp();
     app.sidebar_progress += (target - app.sidebar_progress) * factor;
@@ -2080,6 +2091,17 @@ fn draw_spinner(painter: &Painter, rect: Rect, time: f64) {
 }
 
 fn grid(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, now_ms: i64) {
+    if app.selected_ids.is_empty() {
+        app.touch_selection_mode = false;
+        app.touch_tile_menu = None;
+    }
+    if let Some(menu) = app.touch_tile_menu
+        && menu
+            .popup_id
+            .is_some_and(|id| !egui::Popup::is_id_open(ctx, id))
+    {
+        app.touch_tile_menu = None;
+    }
     // Pinch zoom changes the thumbnail size, like the Zoom slider.
     let pointer = ctx.input(|i| i.pointer.latest_pos());
     let pinch = ctx.input(|i| i.zoom_delta());
@@ -2105,39 +2127,86 @@ fn grid(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, now_ms: i64) {
     let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
     let primary_down = ctx.input(|i| i.pointer.primary_down());
     let primary_released = ctx.input(|i| i.pointer.primary_released());
+    if !primary_down && !primary_released {
+        // The release can be lost when focus changes mid-gesture.
+        app.selection_drag = None;
+    }
     let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
     let drag_mods = ctx.input(|i| i.modifiers);
+    let now = ctx.input(|i| i.time);
+    let touch_press = ctx.input(|i| {
+        i.any_touches()
+            || i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Start,
+                        ..
+                    }
+                )
+            })
+    });
     let popup_open = egui::Popup::is_any_open(ctx);
-    let can_select = !popup_open
-        && !app.settings_open
+    let can_select = !app.settings_open
         && !app.create_open
         && !app.filter_open
         && !app.view_open
         && app.delete_confirm.is_none();
-    if primary_pressed
-        && can_select
-        && let Some(pos) = pointer_pos
-        && grid_rect.contains(pos)
-        && pos.x < grid_rect.right() - 76.0
-    {
-        app.selection_drag = Some(SelectionDrag {
-            start: pos,
-            current: pos,
-            active: false,
-            additive: drag_mods.alt || drag_mods.command,
-        });
-    }
-    if primary_down
-        && let Some(drag) = app.selection_drag.as_mut()
+    let mut cancel_selection_drag = false;
+    let mut touch_menu_to_open = None;
+    if let Some(drag) = app.selection_drag.as_mut()
         && let Some(pos) = pointer_pos
     {
-        drag.current = pos;
-        if !drag.active && drag.start.distance(pos) > 8.0 {
-            drag.active = true;
+        if drag.touch {
+            match drag.stage {
+                SelectionDragStage::Pending => {
+                    if drag.start.distance(pos) > 8.0 {
+                        // The finger moved before the hold time: this is a scroll,
+                        // not a selection drag.
+                        cancel_selection_drag = true;
+                    } else if primary_down && now - drag.started_at >= TOUCH_SELECT_HOLD {
+                        if let Some(tile_id) = drag.context_tile {
+                            drag.stage = SelectionDragStage::Menu;
+                            drag.current = drag.start;
+                            touch_menu_to_open = Some((tile_id, drag.start));
+                        } else {
+                            drag.stage = SelectionDragStage::Rect;
+                            drag.current = pos;
+                        }
+                    } else if primary_down {
+                        let remaining = TOUCH_SELECT_HOLD - (now - drag.started_at);
+                        ctx.request_repaint_after(Duration::from_secs_f64(remaining.max(0.0)));
+                    }
+                }
+                SelectionDragStage::Rect => {
+                    if primary_down {
+                        drag.current = pos;
+                    }
+                }
+                SelectionDragStage::Menu | SelectionDragStage::Dismiss => {}
+            }
+        } else if primary_down && drag.stage != SelectionDragStage::Dismiss {
+            drag.current = pos;
+            if drag.stage == SelectionDragStage::Pending && drag.start.distance(pos) > 8.0 {
+                drag.stage = SelectionDragStage::Rect;
+            }
         }
     }
-
-    let now = ctx.input(|i| i.time);
+    if cancel_selection_drag {
+        app.selection_drag = None;
+    }
+    if let Some((tile_id, pos)) = touch_menu_to_open {
+        app.select_for_context(tile_id);
+        app.touch_tile_menu = Some(TouchTileMenu {
+            tile_id,
+            pos,
+            popup_id: None,
+        });
+    }
+    let touch_selecting = app
+        .selection_drag
+        .as_ref()
+        .is_some_and(|drag| drag.touch && drag.stage == SelectionDragStage::Rect);
     let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
 
     if app.timeline.generation != app.scroll_generation {
@@ -2150,6 +2219,12 @@ fn grid(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, now_ms: i64) {
         .id_salt(("gallery_scroll", app.scroll_generation))
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    if touch_selecting {
+        scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+            drag: egui::scroll_area::DragScroll::Never,
+            ..Default::default()
+        });
+    }
     if app.scroll_to_top {
         scroll = scroll.vertical_scroll_offset(0.0);
         app.scroll_to_top = false;
@@ -2298,7 +2373,46 @@ fn grid(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, now_ms: i64) {
         }
     });
 
-    if let Some(drag) = app.selection_drag.filter(|drag| drag.active) {
+    if primary_pressed
+        && let Some(pos) = pointer_pos
+        && grid_rect.contains(pos)
+        && pos.x < grid_rect.right() - 76.0
+        && (popup_open
+            || (can_select
+                && (touch_press
+                    || !tile_hits
+                        .iter()
+                        .any(|(_, tile_rect)| tile_rect.contains(pos)))))
+    {
+        let pressed_tile = tile_hits
+            .iter()
+            .find(|(_, tile_rect)| tile_rect.contains(pos))
+            .map(|(tile_id, _)| *tile_id);
+        app.selection_drag = Some(SelectionDrag {
+            start: pos,
+            current: pos,
+            stage: if popup_open {
+                SelectionDragStage::Dismiss
+            } else {
+                SelectionDragStage::Pending
+            },
+            additive: drag_mods.alt || drag_mods.command || app.touch_selection_mode,
+            touch: touch_press,
+            started_at: now,
+            context_tile: if touch_press && !popup_open {
+                pressed_tile.filter(|id| app.selected_ids.contains(id))
+            } else {
+                None
+            },
+        });
+        if touch_press && !popup_open {
+            ctx.request_repaint_after(Duration::from_secs_f64(TOUCH_SELECT_HOLD));
+        }
+    }
+    if let Some(drag) = app
+        .selection_drag
+        .filter(|drag| drag.stage == SelectionDragStage::Rect)
+    {
         let rect = Rect::from_two_pos(drag.start, drag.current);
         let accent = theme::accent();
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -2313,30 +2427,38 @@ fn grid(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, now_ms: i64) {
         painter.rect_stroke(rect, 0.0, Stroke::new(1.5, accent), StrokeKind::Inside);
     }
     if primary_released && let Some(drag) = app.selection_drag.take() {
-        if drag.active {
-            let rect = Rect::from_two_pos(drag.start, drag.current);
-            if !drag.additive {
-                app.selected_ids.clear();
-            }
-            let mut last = None;
-            for (id, tile_rect) in &tile_hits {
-                if tile_rect.intersects(rect) {
-                    app.selected_ids.insert(*id);
-                    last = Some(*id);
+        match drag.stage {
+            SelectionDragStage::Menu | SelectionDragStage::Dismiss => {}
+            SelectionDragStage::Rect => {
+                let rect = Rect::from_two_pos(drag.start, drag.current);
+                if !drag.additive {
+                    app.selected_ids.clear();
+                }
+                let mut last = None;
+                for (id, tile_rect) in &tile_hits {
+                    if tile_rect.intersects(rect) {
+                        app.selected_ids.insert(*id);
+                        last = Some(*id);
+                    }
+                }
+                if let Some(id) = last {
+                    app.selection_anchor = Some(id);
+                } else if !drag.additive {
+                    app.selection_anchor = None;
+                }
+                if drag.touch {
+                    app.touch_selection_mode = !app.selected_ids.is_empty();
                 }
             }
-            if let Some(id) = last {
-                app.selection_anchor = Some(id);
-            } else if !drag.additive {
-                app.selection_anchor = None;
+            SelectionDragStage::Pending => {
+                if let Some(pos) = pointer_pos
+                    && !tile_hits
+                        .iter()
+                        .any(|(_, tile_rect)| tile_rect.contains(pos))
+                {
+                    app.clear_selection();
+                }
             }
-        } else if let Some(pos) = pointer_pos
-            && !tile_hits
-                .iter()
-                .any(|(_, tile_rect)| tile_rect.contains(pos))
-        {
-            app.selected_ids.clear();
-            app.selection_anchor = None;
         }
     }
 
@@ -2370,7 +2492,11 @@ fn tile(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect, phot
     let cloud_failed = app.thumb_cloud_failed.contains(&id);
     let selected = app.selected_ids.contains(&id);
 
-    let response = ui.interact(rect, egui::Id::unique(("tile", id)), Sense::click());
+    let response = ui.interact(
+        rect,
+        egui::Id::unique(("tile", id)),
+        Sense::click_and_drag(),
+    );
     let hovered = response.hovered();
     let radius = CornerRadius::same(12);
     ui.painter().rect_filled(
@@ -2451,13 +2577,14 @@ fn tile(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect, phot
 
     draw_selection_overlay(ui.painter(), rect, radius, selected);
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    if response.secondary_clicked() {
-        app.select_for_context(id);
-    }
-    let _ = response.context_menu(|ui| {
-        tile_context_menu(app, ctx, ui, TileTarget::Photo(photo_index));
-    });
-    if response.clicked() && !app.selection_drag.as_ref().is_some_and(|drag| drag.active) {
+    show_tile_context_menu(app, ctx, &response, id, TileTarget::Photo(photo_index));
+    handle_tile_drag(app, ctx, &response, id);
+    if response.clicked()
+        && !app
+            .selection_drag
+            .as_ref()
+            .is_some_and(SelectionDrag::blocks_click)
+    {
         handle_tile_click(app, ctx, TileTarget::Photo(photo_index));
     } else if hovered {
         let photo = &app.photos[photo_index];
@@ -2507,7 +2634,7 @@ fn favorite_video_tile(
     let response = ui.interact(
         rect,
         egui::Id::unique(("favorite_video", id)),
-        Sense::click(),
+        Sense::click_and_drag(),
     );
     let hovered = response.hovered();
     let radius = CornerRadius::same(12);
@@ -2588,13 +2715,14 @@ fn favorite_video_tile(
         return;
     }
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    if response.secondary_clicked() {
-        app.select_for_context(id);
-    }
-    let _ = response.context_menu(|ui| {
-        tile_context_menu(app, ctx, ui, TileTarget::Video(video_index));
-    });
-    if response.clicked() && !app.selection_drag.as_ref().is_some_and(|drag| drag.active) {
+    show_tile_context_menu(app, ctx, &response, id, TileTarget::Video(video_index));
+    handle_tile_drag(app, ctx, &response, id);
+    if response.clicked()
+        && !app
+            .selection_drag
+            .as_ref()
+            .is_some_and(SelectionDrag::blocks_click)
+    {
         handle_tile_click(app, ctx, TileTarget::Video(video_index));
     } else if hovered {
         let mut tip = format!(
@@ -2631,7 +2759,11 @@ fn album_video_tile(
     let group_provider = app.duplicate_provider_for_key(&video.key());
     let library_marker = app.library_marker(&video.path);
     let selected = app.selected_ids.contains(&id);
-    let response = ui.interact(rect, egui::Id::unique(("album_video", id)), Sense::click());
+    let response = ui.interact(
+        rect,
+        egui::Id::unique(("album_video", id)),
+        Sense::click_and_drag(),
+    );
     let hovered = response.hovered();
     let radius = CornerRadius::same(12);
     ui.painter().rect_filled(
@@ -2692,13 +2824,14 @@ fn album_video_tile(
         theme::overlay_text_dim(),
     );
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    if response.secondary_clicked() {
-        app.select_for_context(id);
-    }
-    let _ = response.context_menu(|ui| {
-        tile_context_menu(app, ctx, ui, TileTarget::Video(video_index));
-    });
-    if response.clicked() && !app.selection_drag.as_ref().is_some_and(|drag| drag.active) {
+    show_tile_context_menu(app, ctx, &response, id, TileTarget::Video(video_index));
+    handle_tile_drag(app, ctx, &response, id);
+    if response.clicked()
+        && !app
+            .selection_drag
+            .as_ref()
+            .is_some_and(SelectionDrag::blocks_click)
+    {
         handle_tile_click(app, ctx, TileTarget::Video(video_index));
     } else if hovered {
         let mut tip = format!(
@@ -3265,7 +3398,7 @@ fn videos_view(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui) {
                 let response = ui.interact(
                     card_rect,
                     egui::Id::unique(("video", video_id)),
-                    Sense::click(),
+                    Sense::click_and_drag(),
                 );
                 let hovered = response.hovered();
                 let radius = CornerRadius::same(12);
@@ -3352,16 +3485,21 @@ fn videos_view(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui) {
                     theme::text_dim(),
                 );
                 let response = response.on_hover_cursor(CursorIcon::PointingHand);
-                if response.secondary_clicked() {
-                    app.select_for_context(video_id);
-                }
-                let _ = response.context_menu(|ui| {
-                    tile_context_menu(app, ctx, ui, TileTarget::Video(video_index));
-                });
+                show_tile_context_menu(
+                    app,
+                    ctx,
+                    &response,
+                    video_id,
+                    TileTarget::Video(video_index),
+                );
+                handle_tile_drag(app, ctx, &response, video_id);
                 if star_clicked {
                     app.toggle_video_favorite(video_index);
                 } else if response.clicked()
-                    && !app.selection_drag.as_ref().is_some_and(|drag| drag.active)
+                    && !app
+                        .selection_drag
+                        .as_ref()
+                        .is_some_and(SelectionDrag::blocks_click)
                 {
                     handle_tile_click(app, ctx, TileTarget::Video(video_index));
                 } else if hovered {
@@ -3572,8 +3710,24 @@ fn draw_selection_overlay(painter: &Painter, rect: Rect, radius: CornerRadius, s
     );
 }
 
+fn handle_tile_drag(app: &mut BunneryApp, ctx: &egui::Context, response: &egui::Response, id: u64) {
+    if !response.drag_started() || ctx.input(|i| i.any_touches()) {
+        return;
+    }
+    if !app.selected_ids.contains(&id) {
+        app.selected_ids.clear();
+        app.selected_ids.insert(id);
+        app.selection_anchor = Some(id);
+    }
+    app.drag_selected_files(ctx);
+}
+
 fn handle_tile_click(app: &mut BunneryApp, ctx: &egui::Context, target: TileTarget) {
-    if app.selection_drag.as_ref().is_some_and(|drag| drag.active) {
+    if app
+        .selection_drag
+        .as_ref()
+        .is_some_and(SelectionDrag::blocks_click)
+    {
         return;
     }
     let (target, id) = match target {
@@ -3586,6 +3740,23 @@ fn handle_tile_click(app: &mut BunneryApp, ctx: &egui::Context, target: TileTarg
             (TileTarget::Video(index), app.videos[index].id())
         }
     };
+    let touch_click = app.selection_drag.as_ref().is_some_and(|drag| drag.touch)
+        || ctx.input(|i| {
+            i.any_touches()
+                || i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Touch { .. }))
+        });
+    if touch_click && app.touch_selection_mode {
+        app.toggle_select(id);
+        if app.selected_ids.is_empty() {
+            app.clear_selection();
+        }
+        return;
+    }
+    if !touch_click {
+        app.touch_selection_mode = false;
+    }
     let (shift, additive) =
         ctx.input(|i| (i.modifiers.shift, i.modifiers.alt || i.modifiers.command));
     if shift {
@@ -3605,8 +3776,53 @@ fn handle_tile_click(app: &mut BunneryApp, ctx: &egui::Context, target: TileTarg
     }
 }
 
+fn show_tile_context_menu(
+    app: &mut BunneryApp,
+    ctx: &egui::Context,
+    response: &egui::Response,
+    id: u64,
+    target: TileTarget,
+) {
+    if response.secondary_clicked() {
+        app.select_for_context(id);
+    }
+    let popup_id = response.id.with("popup");
+    let mut menu_pos = None;
+    let mut open_menu = false;
+    let mut clear_menu = false;
+    if let Some(menu) = app
+        .touch_tile_menu
+        .as_mut()
+        .filter(|menu| menu.tile_id == id)
+    {
+        match menu.popup_id {
+            Some(known) if !egui::Popup::is_id_open(ctx, known) => clear_menu = true,
+            Some(_) => menu_pos = Some(menu.pos),
+            None => {
+                menu.popup_id = Some(popup_id);
+                menu_pos = Some(menu.pos);
+                open_menu = true;
+            }
+        }
+    }
+    if clear_menu {
+        app.touch_tile_menu = None;
+    }
+    let mut popup = egui::Popup::context_menu(response);
+    if let Some(pos) = menu_pos {
+        popup = popup.at_position(pos);
+        // Keep the menu open when the finger lifts after the hold, and let
+        // popup click handling close it on the next tap.
+        popup = popup.open_memory(open_menu.then_some(egui::SetOpenCommand::Bool(true)));
+    }
+    let _ = popup.show(|ui| {
+        tile_context_menu(app, ctx, ui, target);
+    });
+}
+
 fn tile_context_menu(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, target: TileTarget) {
-    let all_files = app.selection_all_local_files();
+    let all_local_files = app.selection_all_local_files();
+    let all_files = app.selection_all_files();
     let all_local = app.selection_all_local();
     if ui.add(egui::Button::new("Open")).clicked() {
         match target {
@@ -3617,7 +3833,10 @@ fn tile_context_menu(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, tar
         return;
     }
     ui.separator();
-    let cut = ui.add_enabled(all_files, egui::Button::new("Cut").shortcut_text("Ctrl+X"));
+    let cut = ui.add_enabled(
+        all_local_files,
+        egui::Button::new("Cut").shortcut_text("Ctrl+X"),
+    );
     if cut.clicked() {
         app.context_copy_selected(ctx, true);
         ui.close();
@@ -3642,7 +3861,7 @@ fn tile_context_menu(app: &mut BunneryApp, ctx: &egui::Context, ui: &mut Ui, tar
     if !has_clipboard {
         let _ = paste.on_disabled_hover_text("The clipboard does not contain files.");
     }
-    let export = ui.add_enabled(all_files, egui::Button::new("Export…"));
+    let export = ui.add_enabled(all_local_files, egui::Button::new("Export…"));
     if export.clicked() {
         app.context_export_selected(ctx);
         ui.close();

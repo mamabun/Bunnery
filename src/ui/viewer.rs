@@ -5,7 +5,9 @@ use egui::{
     pos2, vec2,
 };
 
-use crate::app::BunneryApp;
+use crate::app::{BunneryApp, ViewerItem};
+use crate::ui::slide::SlideState;
+use crate::ui::swipe::SwipeState;
 use crate::ui::{icons, theme};
 use crate::util;
 
@@ -26,10 +28,13 @@ enum Action {
 
 pub fn show(app: &mut BunneryApp, root: &mut Ui) {
     let ctx = root.ctx().clone();
-    let Some((position, total, photo_index)) = app.viewer.as_ref().and_then(|v| {
-        let photo_index = *v.playlist.get(v.pos)?;
-        Some((v.pos, v.playlist.len(), photo_index))
-    }) else {
+    let viewer_info = app.viewer.as_mut().and_then(|v| {
+        let ViewerItem::Photo(photo_index) = v.nav.current_clamped()? else {
+            return None;
+        };
+        Some((v.nav.pos, v.nav.playlist.len(), photo_index))
+    });
+    let Some((position, total, photo_index)) = viewer_info else {
         app.close_viewer();
         return;
     };
@@ -153,13 +158,11 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
             let (
                 mut zoom,
                 mut pan,
-                mut swipe_active,
-                mut swipe_dx,
+                mut swipe,
                 mut wheel_acc,
                 mut wheel_scroll_last,
                 mut wheel_lock,
-                slide_dir,
-                slide_started,
+                mut slide,
             ) = app
                 .viewer
                 .as_ref()
@@ -167,16 +170,22 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                     (
                         v.zoom,
                         v.pan,
-                        v.swipe_active,
-                        v.swipe_dx,
+                        v.nav.swipe,
                         v.wheel_acc,
                         v.wheel_scroll_last,
                         v.wheel_lock,
-                        v.slide_dir,
-                        v.slide_started,
+                        v.nav.slide,
                     )
                 })
-                .unwrap_or((1.0, Vec2::ZERO, false, 0.0, 0.0, 0.0, false, 0.0, 0.0));
+                .unwrap_or((
+                    1.0,
+                    Vec2::ZERO,
+                    SwipeState::default(),
+                    0.0,
+                    0.0,
+                    false,
+                    SlideState::default(),
+                ));
 
             // Fit size for the current photo.
             let pad = 28.0;
@@ -200,32 +209,12 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                 Id::unique("viewer_image"),
                 Sense::click_and_drag(),
             );
-            let mut changed = false;
             let mut gesture_step = 0i32;
-            let swipe_threshold = (image_area.width() * 0.12).clamp(64.0, 140.0);
             let wheel_threshold = 70.0f32;
-            if !edit_active && zoom <= 1.0 {
-                if image_response.drag_started() {
-                    swipe_active = true;
-                    swipe_dx = 0.0;
-                }
-                if swipe_active && image_response.dragged() {
-                    swipe_dx += image_response.drag_delta().x;
-                    let limit = image_area.width() * 0.65;
-                    swipe_dx = swipe_dx.clamp(-limit, limit);
-                }
-                if image_response.drag_stopped() && swipe_active {
-                    swipe_active = false;
-                    if swipe_dx <= -swipe_threshold {
-                        gesture_step = 1;
-                    } else if swipe_dx >= swipe_threshold {
-                        gesture_step = -1;
-                    }
-                    swipe_dx = 0.0;
-                }
-            } else if swipe_active {
-                swipe_active = false;
-                swipe_dx = 0.0;
+            let touch_enabled = !edit_active && zoom <= 1.0;
+            let swipe_update = swipe.update(&ctx, image_area, &[], touch_enabled, &image_response);
+            if swipe_update.step != 0 {
+                gesture_step = swipe_update.step;
             }
             if let Some(pointer) = image_response.hover_pos() {
                 let scroll_vec = ctx.input(|i| i.smooth_scroll_delta);
@@ -248,7 +237,6 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                         let offset = pointer - image_area.center() - pan;
                         pan -= offset * (new_zoom / zoom - 1.0);
                         zoom = new_zoom;
-                        changed = true;
                     }
                 }
                 if horizontal.abs() > 0.01 {
@@ -272,13 +260,11 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                         }
                     } else if zoom > 1.0 && !edit_active {
                         pan.x += horizontal;
-                        changed = true;
                     }
                 }
             }
             if !edit_active && image_response.dragged() && zoom > 1.0 {
                 pan += image_response.drag_delta();
-                changed = true;
             }
             if !edit_active && image_response.double_clicked() && has_texture {
                 if zoom > 1.01 {
@@ -287,7 +273,6 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                 } else {
                     zoom = 2.0;
                 }
-                changed = true;
             }
             if zoom <= 1.0001 {
                 zoom = 1.0;
@@ -300,17 +285,6 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                 );
                 pan.x = pan.x.clamp(-max_pan.x, max_pan.x);
                 pan.y = pan.y.clamp(-max_pan.y, max_pan.y);
-            }
-            if changed && let Some(viewer) = app.viewer.as_mut() {
-                viewer.zoom = zoom;
-                viewer.pan = pan;
-            }
-            if let Some(viewer) = app.viewer.as_mut() {
-                viewer.swipe_active = swipe_active;
-                viewer.swipe_dx = swipe_dx;
-                viewer.wheel_acc = wheel_acc;
-                viewer.wheel_scroll_last = wheel_scroll_last;
-                viewer.wheel_lock = wheel_lock;
             }
             if matches!(action, Action::None) {
                 if gesture_step > 0 {
@@ -334,30 +308,20 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
 
             // Slide the new photo in from the side after stepping, and follow
             // the pointer while a swipe is in progress.
-            let slide_seconds = 0.24;
-            let slide_progress = if slide_dir != 0.0 {
-                (((now - slide_started) / slide_seconds) as f32).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            if slide_dir != 0.0 {
-                if slide_progress >= 1.0 {
-                    if let Some(viewer) = app.viewer.as_mut()
-                        && (viewer.slide_started - slide_started).abs() < 1e-9
-                    {
-                        viewer.slide_dir = 0.0;
-                    }
-                } else {
-                    ctx.request_repaint();
-                }
+            let (slide_x, slide_repaint) = slide.update(now, image_area.width(), has_texture);
+            if slide_repaint {
+                ctx.request_repaint();
             }
-            let slide_ease = 1.0 - (1.0 - slide_progress).powi(3);
-            let slide_x = if slide_dir != 0.0 {
-                slide_dir * image_area.width() * (1.0 - slide_ease)
-            } else {
-                0.0
-            };
-            let drag_x = if swipe_active { swipe_dx } else { 0.0 };
+            if let Some(viewer) = app.viewer.as_mut() {
+                viewer.zoom = zoom;
+                viewer.pan = pan;
+                viewer.nav.swipe = swipe;
+                viewer.nav.slide = slide;
+                viewer.wheel_acc = wheel_acc;
+                viewer.wheel_scroll_last = wheel_scroll_last;
+                viewer.wheel_lock = wheel_lock;
+            }
+            let drag_x = swipe_update.dx;
             let draw_rect = image_rect.translate(vec2(slide_x + drag_x, 0.0));
 
             // Draw or pick on the image while the edit panel is open.

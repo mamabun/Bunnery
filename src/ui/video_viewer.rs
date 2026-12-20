@@ -5,7 +5,7 @@ use egui::{
     vec2,
 };
 
-use crate::app::{BunneryApp, VideoClickFeedback};
+use crate::app::{BunneryApp, VideoClickFeedback, ViewerItem};
 use crate::ui::{icons, theme};
 use crate::util;
 
@@ -84,8 +84,32 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
     });
     let wants_keyboard = ctx.egui_wants_keyboard_input();
 
+    let (video_index, controls_were_visible) = {
+        let Some(viewer) = app.video_viewer.as_mut() else {
+            return;
+        };
+        let controls_were_visible = !pointer_gone
+            && ((now - viewer.last_activity) < HIDE_DELAY
+                || viewer.menu_open
+                || viewer.show_info
+                || viewer.seek_dragging
+                || viewer.volume_dragging);
+        if input_activity {
+            viewer.last_activity = now;
+        } else if pointer_gone {
+            viewer.last_activity = now - HIDE_DELAY - 1.0;
+        }
+        let video_index = match viewer.nav.current_clamped() {
+            Some(ViewerItem::Video(index)) => Some(index),
+            _ => None,
+        };
+        (video_index, controls_were_visible)
+    };
+    let Some(video_index) = video_index else {
+        app.close_video_viewer(&ctx);
+        return;
+    };
     let (
-        video,
         position,
         total,
         status,
@@ -99,29 +123,15 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
         mut seek_dragging,
         mut volume_dragging,
         mut click_feedback,
+        mut swipe,
+        mut slide,
     ) = {
-        let Some(viewer) = app.video_viewer.as_mut() else {
+        let Some(viewer) = app.video_viewer.as_ref() else {
             return;
         };
-        if input_activity {
-            viewer.last_activity = now;
-        } else if pointer_gone {
-            viewer.last_activity = now - HIDE_DELAY - 1.0;
-        }
-        if viewer.playlist.is_empty() {
-            return;
-        }
-        viewer.pos = viewer.pos.min(viewer.playlist.len() - 1);
-        let current_video = viewer
-            .playlist
-            .get(viewer.pos)
-            .or_else(|| viewer.playlist.first())
-            .cloned()
-            .expect("playlist is not empty");
         (
-            current_video,
-            viewer.pos,
-            viewer.playlist.len(),
+            viewer.nav.pos,
+            viewer.nav.playlist.len(),
             viewer.status.clone(),
             viewer
                 .texture
@@ -136,12 +146,22 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
             viewer.seek_dragging,
             viewer.volume_dragging,
             viewer.click_feedback,
+            viewer.nav.swipe,
+            viewer.nav.slide,
         )
+    };
+    let Some(video) = app.videos.get(video_index).cloned() else {
+        app.close_video_viewer(&ctx);
+        return;
     };
     let favorite = app.rating_of(&video) == crate::rating::Rating::Favorite;
     let can_play = status.error.is_none();
 
     let screen = root.max_rect();
+    let (slide_x, slide_repaint) = slide.update(now, screen.width(), texture.is_some());
+    if slide_repaint {
+        ctx.request_repaint();
+    }
     let bottom_rect =
         Rect::from_min_max(pos2(screen.left(), screen.bottom() - BOTTOM_H), screen.max);
     let top_rect = Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + TOP_H));
@@ -268,9 +288,10 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
             let painter = ui.painter().with_clip_rect(screen);
 
             // Video picture fills the window; the controls sit over it.
+            let content_center = screen.center() + vec2(slide_x, 0.0);
             if let Some(error) = status.error.as_deref() {
                 let icon_rect =
-                    Rect::from_center_size(screen.center() - vec2(0.0, 30.0), Vec2::splat(54.0));
+                    Rect::from_center_size(content_center - vec2(0.0, 30.0), Vec2::splat(54.0));
                 icons::film(&painter, icon_rect, theme::text_dim().gamma_multiply(0.6));
                 let text_width = (screen.width() - 140.0).clamp(160.0, 520.0);
                 let galley = painter.layout(
@@ -280,14 +301,14 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                     text_width,
                 );
                 let size = galley.size();
-                let top = screen.center().y - 4.0;
+                let top = content_center.y - 4.0;
                 painter.galley(
-                    pos2(screen.center().x - size.x * 0.5, top),
+                    pos2(content_center.x - size.x * 0.5, top),
                     galley,
                     theme::text(),
                 );
                 painter.text(
-                    pos2(screen.center().x, top + size.y + 16.0),
+                    pos2(content_center.x, top + size.y + 16.0),
                     Align2::CENTER_CENTER,
                     video.file_name(),
                     FontId::proportional(13.0),
@@ -300,7 +321,8 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                     .min(screen.height() / image_h)
                     .max(0.01);
                 let drawn = Vec2::new(image_w * scale, image_h * scale);
-                let dest = Rect::from_center_size(screen.center(), drawn);
+                let dest =
+                    Rect::from_center_size(screen.center(), drawn).translate(vec2(slide_x, 0.0));
                 painter.image(
                     texture_id,
                     dest,
@@ -309,10 +331,10 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                 );
             } else {
                 let spinner_rect =
-                    Rect::from_center_size(screen.center() - vec2(0.0, 14.0), Vec2::splat(36.0));
+                    Rect::from_center_size(content_center - vec2(0.0, 14.0), Vec2::splat(36.0));
                 draw_spinner(&painter, spinner_rect, ctx.input(|i| i.time));
                 painter.text(
-                    screen.center() + vec2(0.0, 34.0),
+                    content_center + vec2(0.0, 34.0),
                     Align2::CENTER_CENTER,
                     "Opening video…",
                     FontId::proportional(14.0),
@@ -330,8 +352,40 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
             } else {
                 screen
             };
-            let stage_response =
-                ui.interact(stage_rect, Id::unique("video_viewer_stage"), Sense::click());
+            let stage_response = ui.interact(
+                stage_rect,
+                Id::unique("video_viewer_stage"),
+                Sense::click_and_drag(),
+            );
+            let swipe_area = if controls_visible && controls_were_visible {
+                stage_rect
+            } else {
+                screen
+            };
+            let mut blocked = [info_rect; 2];
+            let mut blocked_len = 0;
+            if show_info {
+                blocked[blocked_len] = info_rect;
+                blocked_len += 1;
+            }
+            if menu_was_open || menu_open {
+                blocked[blocked_len] = menu_rect;
+                blocked_len += 1;
+            }
+            let swipe_update = swipe.update(
+                &ctx,
+                swipe_area,
+                &blocked[..blocked_len],
+                true,
+                &stage_response,
+            );
+            if swipe_update.step != 0 && matches!(action, Action::None) {
+                action = if swipe_update.step > 0 {
+                    Action::Next
+                } else {
+                    Action::Prev
+                };
+            }
             let click_pos = stage_response.interact_pointer_pos().or(pointer_pos);
             let click_over_overlay = click_pos.is_some_and(|p| {
                 (menu_was_open && menu_rect.contains(p)) || (show_info && info_rect.contains(p))
@@ -566,7 +620,7 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                 ui,
                 prev_rect,
                 ("video_prev", 0u8),
-                "Previous video (Ctrl+Left)",
+                "Previous item (Ctrl+Left)",
                 can_prev,
                 false,
                 |p, r, c| draw_prev_next(p, r.shrink(10.0), c, false),
@@ -661,7 +715,7 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
                 ui,
                 next_rect,
                 ("video_next", 0u8),
-                "Next video (Ctrl+Right)",
+                "Next item (Ctrl+Right)",
                 can_next,
                 false,
                 |p, r, c| draw_prev_next(p, r.shrink(10.0), c, true),
@@ -992,6 +1046,8 @@ pub fn show(app: &mut BunneryApp, root: &mut Ui) {
         viewer.seek_dragging = seek_dragging;
         viewer.volume_dragging = volume_dragging;
         viewer.click_feedback = click_feedback;
+        viewer.nav.swipe = swipe;
+        viewer.nav.slide = slide;
         if viewer.fullscreen != fullscreen {
             viewer.fullscreen = fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));

@@ -587,7 +587,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bunnery"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "base64",
  "chrono",
@@ -601,6 +601,7 @@ dependencies = [
  "sha1",
  "walkdir",
  "windows 0.101.0",
+ "windows-core 0.101.0",
  "winresource",
 ]
 
