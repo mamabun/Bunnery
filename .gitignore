@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+/installer/build/
+
+# Generated installer files
+/installer/app/bunnery.exe
+/installer/Bunnery-Setup.exe
+
+# Local tool folders and attachments
+/.freebuff/
+/.cloud-attachments/
+/.vs

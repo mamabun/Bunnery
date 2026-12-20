@@ -1,0 +1,36 @@
+[package]
+name = "bunnery"
+version = "0.1.0"
+edition = "2024"
+
+# Decode and resize images quickly even in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dependencies]
+base64 = "0.23"
+chrono = "0.4.46"
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "glow", "default_fonts", "accesskit", "clipboard", "system_fonts", "wayland", "x11"] }
+egui = "0.38.1"
+flate2 = "1"
+image = "0.25.10"
+kamadak-exif = "0.6.2"
+plist = "1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+sha1 = "0.10"
+walkdir = "3.1.1"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Search", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# wgpu 30.0.2 creates an empty Vulkan descriptor pool while starting a device.
+# Intel's Windows Vulkan driver (igvk64.dll) crashes on that. This local copy
+# has the upstream fix (wgpu PR #10124) until eframe uses wgpu 31 or newer.
+[patch.crates-io]
+wgpu-hal = { path = "third_party/wgpu-hal" }

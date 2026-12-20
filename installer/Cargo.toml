@@ -1,0 +1,37 @@
+[package]
+name = "bunnery-installer"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "bunnery_installer"
+path = "installer.rs"
+
+[dependencies]
+installrs = { version = "0.1", features = ["gui"] }
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[package.metadata.installrs]
+gui = true
+subsystem = "windows"
+icon = "../assets/bunnery.ico"
+language = 0x0409
+execution-level = "requireAdministrator"
+dpi-aware = "permonitorv2"
+supported-os = ["10"]
+product-name = "Bunnery"
+company-name = "Bunnery"
+file-version = "0.1.0.0"
+product-version = "0.1.0.0"
+legal-copyright = "Copyright (c) 2026 Bunnery"
+
+[package.metadata.installrs.installer]
+file-description = "Bunnery installer"
+original-filename = "Bunnery-Setup.exe"
+
+[package.metadata.installrs.uninstaller]
+file-description = "Bunnery uninstaller"
+original-filename = "uninstall.exe"

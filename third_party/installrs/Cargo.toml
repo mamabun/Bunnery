@@ -1,0 +1,74 @@
+[package]
+name = "installrs"
+version = "0.1.1"
+edition = "2021"
+rust-version = "1.95"
+description = "Build self-contained software installers in plain Rust, with an optional native wizard GUI (Win32 / GTK3), component selection, progress, cancellation, and compression."
+license = "MIT"
+repository = "https://github.com/merlinz01/InstallRS"
+homepage = "https://github.com/merlinz01/InstallRS"
+documentation = "https://docs.rs/installrs"
+readme = "README.md"
+keywords = ["installer", "setup", "wizard", "gui", "uninstaller"]
+categories = ["development-tools", "command-line-utilities", "gui"]
+exclude = [
+    "target/**",
+    ".github/**",
+    "*.png",
+]
+
+[[bin]]
+name = "installrs"
+path = "src/bin/installrs.rs"
+
+[features]
+default = ["lzma", "gzip", "bzip2"]
+lzma = ["dep:lzma-rust2"]
+gzip = ["dep:flate2"]
+bzip2 = ["dep:bzip2"]
+gui = []
+gui-win32 = ["gui", "dep:winsafe"]
+gui-gtk3 = ["gui", "dep:gtk"]
+
+[dependencies]
+anyhow = "1"
+lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "xz", "encoder", "optimization"], optional = true }
+flate2 = { version = "1", features = ["rust_backend"], optional = true }
+bzip2 = { version = "0.6", optional = true }
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.11"
+hex = "0.4"
+syn = { version = "2", features = ["full", "visit"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+glob = "0.3"
+toml = "0.8"
+semver = "1"
+log = "0.4"
+env_logger = "0.11"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ico = "0.5"
+ctrlc = "3"
+
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.27", features = ["gui", "shell"], optional = true }
+mslnk = "0.1"
+winreg = "0.56"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[package.metadata]
+# resolver = "2" applies at workspace level; not needed for single-package crates
+
+[package.metadata.docs.rs]
+features = ["gui-gtk3", "lzma", "gzip", "bzip2"]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+rustdoc-args = ["--cfg", "docsrs"]
